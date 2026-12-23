@@ -1,0 +1,24 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>C5CYD flasher</title>
+<script type="module" src="esp-web-tools/install-button.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#eef1ec;--card:#fff;--ink:#16211d;--dim:#516058;--line:#b9c4bb;--go:#0b6b3a}
+@media(prefers-color-scheme:dark){:root{--bg:#121714;--card:#1c2420;--ink:#e8eee9;--dim:#a3b0a8;--line:#3a4740;--go:#2f9e63}}
+body{font:17px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink);max-width:44rem;margin:0 auto;padding:1.5rem 1rem 3rem}
+h1{font-size:1.7rem;margin:0}h2{font-size:1.2rem;margin:0 0 .3rem}p{margin:.4rem 0 .8rem}.dim{color:var(--dim)}a{color:inherit}.beta{border-left:6px solid #c8741a}.scroll{overflow-x:auto}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:1rem 1.2rem;margin:1rem 0}
+button{font:inherit;font-weight:700;color:#fff;background:var(--go);border:0;border-radius:6px;padding:.7rem 1.3rem;cursor:pointer}button:focus-visible{outline:3px solid #c8741a}
+table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.35rem .5rem;border-bottom:1px solid var(--line)}
+</style>
+<h1>C5CYD flasher</h1><p class="dim">Puts the firmware on both boards from the browser. Use Chrome or Edge on a computer; phones and tablets will not work.</p>
+<section class="beta"><h2>Beta, version 0.5</h2><p>Flashing, the link between the boards, and reception on 13 and 6 cm at 250 kS have worked on real boards. The uSD card, Wi-Fi, 333 kS and the built-in photo have not been proven yet.</p>
+<p>You need a CYD (ESP32-2432S028R), a Waveshare ESP32-C5-Zero, two USB data leads and four wires. <a href="https://github.com/radiogareth/C5_CYD_What-if-">Full instructions and source code</a></p></section>
+<section><h2>1. ESP32-C5-Zero (the transmitter)</h2><p>Connect the C5 by USB, press the button and choose <b>USB JTAG/serial debug unit</b>. If it is not listed, hold BOOT while plugging it in. This replaces whatever is on the board.</p>
+<esp-web-install-button manifest="manifest-c5.json"><button slot="activate">Flash the C5</button><span slot="unsupported">This browser cannot reach USB ports. Please use Chrome or Edge on a computer.</span><span slot="not-allowed">Open this page through start-flasher.py or an https address.</span></esp-web-install-button></section>
+<section><h2>2. CYD, ESP32-2432S028R (the player)</h2><p>Connect the CYD by USB, press the button and choose the <b>CH340</b> or <b>USB Serial</b> port. If no port is listed, your computer may need the CH340 driver, or the lead may be for charging only. If it cannot connect, hold BOOT on the CYD while it tries.</p><p>Updating a CYD that already runs C5CYD: leave "Erase device" unticked to keep your settings.</p>
+<esp-web-install-button manifest="manifest-cyd.json"><button slot="activate">Flash the CYD</button><span slot="unsupported">This browser cannot reach USB ports. Please use Chrome or Edge on a computer.</span><span slot="not-allowed">Open this page through start-flasher.py or an https address.</span></esp-web-install-button></section>
+<section><h2>3. Wire them together (power off)</h2><div class="scroll"><table><tr><th>CYD</th><th>ESP32-C5-Zero</th><th>Job</th></tr>
+<tr><td>GND (CN1)</td><td>GND</td><td>common ground</td></tr><tr><td>IO27 (CN1)</td><td>GP12 (RX)</td><td>stream to the C5</td></tr><tr><td>IO22 (CN1)</td><td>GP11 (TX)</td><td>replies</td></tr><tr><td>IO35 (P3)</td><td>GP9</td><td>send / wait</td></tr></table></div>
+<p>Keep the wires short and power each board from its own USB lead. Do not join the 3.3 V or 5 V pins.</p></section>
+<section><h2>4. Try it</h2><p>Power both boards. The top right corner of the CYD should say <b>C5 ready</b> with a green dot; if not, check the wires.</p>
+<p>In Settings, enter your callsign and turn <b>Test mode</b> on, which keeps the transmitter output off. Choose "Built-in test card 250 kS", raise the level from 0 and press Start. If that runs well, turn Test mode off and try it into a dummy load.</p></section>
+<p class="dim">For licensed radio amateurs only. Test into a dummy load first. GPL-3.0; the C5 firmware is based on the ESP32-C5 <a href="https://github.com/Photoluis/ESP32-C5_13-6CM_pdx-datv-beacon">beacon by Photoluis / IZ7PDX</a> and C5Cast 0.3. Flashing uses <a href="https://github.com/esphome/esp-web-tools">ESP Web Tools</a>.</p></html>

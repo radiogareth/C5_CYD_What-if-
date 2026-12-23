@@ -1,0 +1,340 @@
+diff -ru -x '*.orig' a/main/CMakeLists.txt b/main/CMakeLists.txt
+--- a/main/CMakeLists.txt	2026-12-23 11:46:55.222887879 +0000
++++ b/main/CMakeLists.txt	2026-12-23 12:22:14.839423264 +0000
+@@ -1,7 +1,7 @@
+ idf_component_register(SRCS "main.c" "rf_c5.c" "dvbs2_enc.c" "s2_test.c" "ts_mux.c" "led_status.c" "beacon.c" "web_c5.c" "chip_temp.c" "usb_mode.c"
+                        EMBED_TXTFILES "web/index.html"
+                        REQUIRES esp_phy esp_wifi esp_netif esp_event nvs_flash esp_rom esp_timer esp_hw_support esp_partition
+-                                esp_driver_gpio esp_driver_usb_serial_jtag esp_driver_rmt esp_driver_tsens esp_http_server)
++                                esp_driver_gpio esp_driver_uart esp_driver_usb_serial_jtag esp_driver_rmt esp_driver_tsens esp_http_server)
+ 
+ # controllo dei limiti del banco 0 (sram_guard.ld)
+ target_link_libraries(${COMPONENT_LIB} INTERFACE "-T${CMAKE_CURRENT_SOURCE_DIR}/sram_guard.ld")
+diff -ru -x '*.orig' a/main/main.c b/main/main.c
+--- a/main/main.c	2026-12-23 11:46:55.221079756 +0000
++++ b/main/main.c	2026-12-23 12:22:14.840866670 +0000
+@@ -157,6 +157,7 @@
+ 
+ void pdx_usb_request(const char *);
+ void pdx_usb_report(void);
++void pdx_link_start(void);
+ void pdx_usb_run_if_pending(const pdx_bcn_cfg_t *);
+ 
+ void app_main(void)
+@@ -214,6 +215,8 @@
+     else { pdx_web_set_state("CONFIG"); pdx_web_start(); }
+     printf("\nPDX ESP32-C5 %s pronto (nessun comando trasmette)\n", FW_VERSION);
+ 
++    pdx_link_start();                                     /* serial link for the CYD player */
++
+     char line[96];
+     bool led_red = false;
+     for (;;) {
+diff -ru -x '*.orig' a/main/rf_c5.c b/main/rf_c5.c
+--- a/main/rf_c5.c	2026-12-23 11:46:55.244524711 +0000
++++ b/main/rf_c5.c	2026-12-23 12:22:14.840997683 +0000
+@@ -905,6 +905,8 @@
+     uint32_t st_max[8], st_kcyc[8], st_n[8];   /* per fase: 0 nuovo campo, 1 pacchetti, 2+ job (scr, bch, ldpc, par, xor) */
+ } lv;
+ 
++uint32_t pdx_rf_live_dummies(void) { return lv.dummies; }
++
+ /* un passo del produttore; false se non c'è niente da fare (frame successivo già pronto) */
+ static __attribute__((noinline)) bool live_producer_step(void)   /* in flash: non critico al ciclo */
+ {
+diff -ru -x '*.orig' a/main/usb_mode.c b/main/usb_mode.c
+--- a/main/usb_mode.c	2026-12-23 11:46:55.164258962 +0000
++++ b/main/usb_mode.c	2026-12-23 12:22:14.842016106 +0000
+@@ -1,4 +1,15 @@
+-/* USB transport-stream input for the PDX C5 beacon - GPL-3.0
++/* Transport-stream input (USB or serial wires) for the PDX C5 beacon - GPL-3.0
++ *
++ * SERIAL LINK (added for the CYD player, December 2026): the same transmit mode fed from UART1 instead of USB, so a small
++ * microcontroller can replace the PC / Raspberry Pi. 921600 baud 8N1 with RTS flow control: GPIO12 = data in, GPIO11 = replies out,
++ * GPIO9 = RTS out (low = send, high = wait). Commands (one line each):
++ *   PING                                                       -> C5:IDLE <version>
++ *   TX <13|6> <kHz> <sr> <amp> <call> <ant -1|0|1> <dry 0|1>   -> C5:OK, reboot, C5:READY; then plain 188-byte TS packets
++ * dry = 1 runs everything except the RF output stage. While transmitting the board reports "C5:S <packets> <nulls> <dummy frames>"
++ * (hex) about once a second. A null packet carrying "C5STOP!!" ends the transmission at once; 3 s of silence ends it too.
++ * "C5:SEG" = long transmission, the board restarts its transmitter: stop sending and wait for the next C5:READY.
++ *
++ * USB MODE (unchanged):
+  * Command "USB <13|6> <kHz> <sr> <amp> <call> [ant 0|1]" -> request saved in NVS -> reboot into LAB (clean radio) ->
+  * pdx_usb_run_if_pending() -> TX with the TS taken from USB. During TX the engine masks interrupts, so the USB
+  * hardware FIFO is polled from the engine's stream loop (pdx_usb_poll, one call per ~300 us interval).
+@@ -26,6 +37,8 @@
+ #include "esp_rom_sys.h"
+ #include "driver/gpio.h"
+ #include "soc/interrupts.h"
++#include "driver/uart.h"
++#include "hal/uart_ll.h"
+ #include "beacon.h"
+ #include "rf_c5.h"
+ #include "led_status.h"
+@@ -34,56 +47,111 @@
+ #define RING_MAX 2048u                       /* the ring lives in the low-power RAM: what the engine leaves free (see pdx_usb_run_if_pending) */
+ #define RING_MIN 512u
+ #define ENGINE_LP_BYTES (6144u + 8100u)      /* rf_c5.c takes live_bch + live_cw1 from the same RAM when the TX starts */
+-typedef struct { uint32_t magic, band, khz, sr; int32_t amp; char call[16]; int32_t ant; } req_t;   /* ant: -1 as configured, 0 PCB ceramic, 1 IPEX */
+-static req_t req;
++typedef struct { uint32_t magic, band, khz, sr; int32_t amp; char call[16]; int32_t ant; uint32_t src, dry; } req_t;   /* ant: -1 as configured, 0 PCB ceramic, 1 IPEX */
++#define SRC_USB  0u
++#define SRC_UART 1u
++#define LINK_UART  UART_NUM_1
++#define LINK_HW    UART_LL_GET_HW(1)
++#define LINK_BAUD  921600
++#define LINK_RX    12
++#define LINK_TX    11
++#define LINK_RTS   9
++#define LINK_VER   "C5CAST-LINK-1"
++uint32_t pdx_rf_live_dummies(void);
+ static uint8_t *ring;
+ static volatile uint32_t rd, wr;
+ static volatile bool active, got_data;
+ static volatile int64_t last_rx;
+-static pdx_bcn_cfg_t cfg;
+-static int band;
++/* bank 0 has less than 100 bytes to spare: no new static data here. Requests and settings live on the heap, counters in the low-power RAM */
+ 
+-static bool req_save(void)
++static void link_say(const char *f, ...)                /* a reply line on the serial link; the leading newline ends any boot noise */
++{
++    char l[80]; va_list a; va_start(a, f); int n = vsnprintf(l, sizeof l, f, a); va_end(a);
++    if (n > (int)sizeof l - 1) n = sizeof l - 1;
++    for (int i = 0; i < n; i++) {
++        for (int k = 0; k < 20 && !uart_ll_get_txfifo_len(LINK_HW); k++) vTaskDelay(1);
++        const uint8_t c = (uint8_t)l[i]; uart_ll_write_txfifo(LINK_HW, &c, 1);
++    }
++}
++/* no driver is installed (no interrupts, no buffers): the FIFO is always polled */
++static bool link_init(void)
++{
++    const uart_config_t c = {.baud_rate = LINK_BAUD, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE, .stop_bits = UART_STOP_BITS_1,
++                             .flow_ctrl = UART_HW_FLOWCTRL_RTS, .rx_flow_ctrl_thresh = 96, .source_clk = UART_SCLK_XTAL};
++    if (uart_param_config(LINK_UART, &c) != ESP_OK || uart_set_pin(LINK_UART, LINK_TX, LINK_RX, LINK_RTS, UART_PIN_NO_CHANGE) != ESP_OK) return false;
++    gpio_pullup_en(LINK_RX);                              /* quiet input when nothing is connected */
++    uart_ll_rxfifo_rst(LINK_HW);
++    return true;
++}
++
++static bool req_save(const req_t *q)
+ {
+     nvs_handle_t h;
+     if (nvs_open("usbreq", NVS_READWRITE, &h) != ESP_OK) return false;
+-    esp_err_t e = nvs_set_blob(h, "req", &req, sizeof req);
++    esp_err_t e = nvs_set_blob(h, "req", q, sizeof *q);
+     if (e == ESP_OK) e = nvs_commit(h);
+     nvs_close(h);
+     return e == ESP_OK;
+ }
+ 
+-static bool req_take(void)             /* read and erase, so a later LAB boot never re-runs it */
++static bool req_take(req_t *q)             /* read and erase, so a later LAB boot never re-runs it */
+ {
+-    nvs_handle_t h; size_t n = sizeof req; bool ok = false;
++    nvs_handle_t h; size_t n = sizeof *q; bool ok = false;
+     if (nvs_open("usbreq", NVS_READWRITE, &h) != ESP_OK) return false;
+-    if (nvs_get_blob(h, "req", &req, &n) == ESP_OK && n == sizeof req && req.magic == MAGIC) ok = true;
++    if (nvs_get_blob(h, "req", q, &n) == ESP_OK && n == sizeof *q && q->magic == MAGIC) ok = true;
+     nvs_erase_all(h); nvs_commit(h); nvs_close(h);
+     return ok;
+ }
+ 
+ static void rep_clear(void);
+ 
+-void pdx_usb_request(const char *p)
++static void do_request(const char *p, uint32_t src)
+ {
+-    unsigned b, khz, sr; int amp; char call[16] = {0}; int ant = -1;
+-    const int nf = sscanf(p, "%*s %u %u %u %d %15s %d", &b, &khz, &sr, &amp, call, &ant);
+-    if (nf != 5 && nf != 6) { printf("ERR uso: USB <13|6> <kHz> <sr> <amp> <call> [ant: 0 PCB, 1 IPEX]\n"); return; }
++    req_t req;
++    unsigned b, khz, sr; int amp; char call[16] = {0}; int ant = -1, dry = 0;
++    const int nf = sscanf(p, "%*s %u %u %u %d %15s %d %d", &b, &khz, &sr, &amp, call, &ant, &dry);
++    if (nf < 5) {
++        if (src == SRC_UART) link_say("\nC5:ERR command\n");
++        else printf("ERR uso: USB <13|6> <kHz> <sr> <amp> <call> [ant: 0 PCB, 1 IPEX]\n");
++        return;
++    }
+     bool ok = (b == 13 && khz >= 2300000 && khz <= 2450000) || (b == 6 && khz >= 5650000 && khz <= 5850000);
+     ok = ok && (sr == 125000 || sr == 250000 || sr == 333000) && amp >= 1 && amp <= 300 && call[0];
+-    if (nf == 6 && ant != 0 && ant != 1) ok = false;
++    if (ant < -1 || ant > 1 || dry < 0 || dry > 1) ok = false;
+     for (const char *c = call; *c; c++) if (!isalnum((unsigned char)*c) && *c != '/') ok = false;
+-    if (!ok) { printf("ERR USB parametri\n"); return; }
++    if (!ok) { if (src == SRC_UART) link_say("\nC5:ERR settings\n"); else printf("ERR USB parametri\n"); return; }
+     memset(&req, 0, sizeof req);
+     req.magic = MAGIC; req.band = (b == 13) ? 0 : 1; req.khz = khz; req.sr = sr; req.amp = amp;
+-    req.ant = (nf == 6) ? ant : -1;
++    req.ant = ant; req.src = src; req.dry = (uint32_t)dry;
+     strcpy(req.call, call);
+     rep_clear();
+-    if (!req_save()) { printf("ERR USB nvs\n"); return; }
+-    printf("OK USB riavvio\n"); fflush(stdout);
++    if (!req_save(&req)) { if (src == SRC_UART) link_say("\nC5:ERR memory\n"); else printf("ERR USB nvs\n"); return; }
++    if (src == SRC_UART) link_say("\nC5:OK\n"); else { printf("OK USB riavvio\n"); fflush(stdout); }
+     vTaskDelay(pdMS_TO_TICKS(100));
+     pdx_bcn_reboot(PDX_BCN_BOOT_LAB, (int)req.band, 1);
+ }
++void pdx_usb_request(const char *p) { do_request(p, SRC_USB); }
++
++/* configuration mode: answers the serial link while the dashboard and the USB console stay available */
++static void link_task(void *arg)
++{
++    (void)arg;
++    char l[96]; unsigned n = 0;
++    link_say("\nC5:IDLE %s\n", LINK_VER);
++    for (;;) {
++        if (!uart_ll_get_rxfifo_len(LINK_HW)) { vTaskDelay(1); continue; }
++        uint8_t c; uart_ll_read_rxfifo(LINK_HW, &c, 1);
++        if (c != '\n' && c != '\r') { if (n < sizeof l - 1 && c >= 32 && c < 127) l[n++] = (char)c; else n = 0; continue; }
++        l[n] = 0; n = 0;
++        if (!strcmp(l, "PING")) link_say("\nC5:IDLE %s\n", LINK_VER);
++        else if (!strncmp(l, "TX ", 3)) do_request(l, SRC_UART);
++    }
++}
++void pdx_link_start(void)
++{
++    if (!link_init() || xTaskCreate(link_task, "link", 4608, NULL, 4, NULL) != pdPASS) printf("ERR LINK: serial link not started\n");
++    else printf("LINK ready: RX GPIO%d, TX GPIO%d, RTS GPIO%d, %d baud\n", LINK_RX, LINK_TX, LINK_RTS, LINK_BAUD);
++}
+ 
+ /* The radio engine hands RAM banks 1 and 2 to the DAC in turn while it transmits, and bank 0 is full: anything the polling code touches
+  * would be unreadable half of the time. So this block and the ring live in the low-power RAM, which the CPU can always reach. */
+@@ -98,6 +166,7 @@
+     uint32_t lp_free0, lp_free1, ring_addr, dg_addr;
+     uint32_t cy_n[3], cy_max[3], cy_sum[3];                /* CPU cycles: 0 pass with a real packet, 1 pass with a null, 2 poll that read data */
+     int64_t t0, tp0, tp1, tq0, tq1;
++    uint32_t src; bool stop;                               /* where the data comes from; stop marker received */
+ } diag_t;
+ static diag_t *dg;
+ 
+@@ -158,6 +227,7 @@
+             if (i + 188 <= rs) memcpy(pkt, ring + i, 188);
+             else { const uint32_t k = rs - i; memcpy(pkt, ring + i, k); memcpy(pkt + k, ring, 188 - k); }
+             rd = r + 188;
++            if (pkt[1] == 0x1F && pkt[2] == 0xFF && pkt[4] == 'C' && !memcmp(pkt + 4, "C5STOP!!", 8)) dg->stop = true;
+             if (pkt[1] == 0x1F && pkt[2] == 0xFF && pkt[8] == 0xA5) {          /* feed.py test stream: numbered nulls */
+                 const uint32_t sq = ((uint32_t)pkt[4] << 24) | ((uint32_t)pkt[5] << 16) | ((uint32_t)pkt[6] << 8) | pkt[7];
+                 if (dg->seq_have) { if (sq > dg->seq_last + 1) dg->seq_gap += sq - dg->seq_last - 1; else if (sq <= dg->seq_last) dg->seq_dup++; }
+@@ -213,13 +283,46 @@
+     }
+ }
+ 
+-/* the engine calls this every interval pair */
++/* serial link: plain TS bytes. The FIFO holds 128 bytes and one 300 us interval brings at most 28 at 921600 baud; when the ring is full the
++ * bytes stay in the FIFO and RTS tells the sender to wait. */
++static void link_drain(void)
++{
++    const uint32_t rm = dg->rm;
++    uint32_t n = uart_ll_get_rxfifo_len(LINK_HW), w = wr;
++    const uint32_t room = rm + 1u - (w - rd);
++    if (n > room) { n = room; dg->n_full++; }
++    if (!n) return;
++    for (uint32_t i = 0; i < n; i++) ring[w++ & rm] = (uint8_t)LINK_HW->fifo.val;
++    __sync_synchronize();
++    wr = w;
++    dg->n_polldata++; dg->bytes_in += n; dg->pbytes += n;
++    last_rx = dg->now; got_data = true;
++    if (!dg->tq0) dg->tq0 = dg->now;
++    dg->tq1 = dg->now;
++    if (w - rd > dg->fill_max) dg->fill_max = w - rd;
++}
++static void link_report(void)                              /* no printf here: interrupts are masked and time is short */
++{
++    if (uart_ll_get_txfifo_len(LINK_HW) < 40u) return;
++    const uint32_t v[3] = {dg->n_pass, dg->n_null, pdx_rf_live_dummies()};
++    uint8_t l[34]; unsigned k = 0;
++    l[k++] = '\n'; l[k++] = 'C'; l[k++] = '5'; l[k++] = ':'; l[k++] = 'S';
++    for (int i = 0; i < 3; i++) {
++        l[k++] = ' ';
++        for (int b = 28; b >= 0; b -= 4) { const uint32_t d = (v[i] >> b) & 15u; l[k++] = (uint8_t)(d < 10u ? '0' + d : 'a' + d - 10u); }
++    }
++    l[k++] = '\n';
++    uart_ll_write_txfifo(LINK_HW, l, k);
++}
++
++/* the engine calls this every interval (300 us) */
+ void pdx_usb_poll(void)
+ {
+     if (!active) return;
+     if ((++dg->n_poll & 255u) == 0) dg->now = esp_timer_get_time();
+     const uint32_t c0 = esp_cpu_get_cycle_count(), pn = dg->n_polldata;
+-    rx_drain(3);
++    if (dg->src == SRC_UART) { link_drain(); if ((dg->n_poll & 4095u) == 0) link_report(); }
++    else rx_drain(3);
+     if (dg->n_polldata != pn) cy_add(2, esp_cpu_get_cycle_count() - c0);
+ }
+ 
+@@ -235,11 +338,11 @@
+ 
+ bool pdx_usb_want_stop(void)                  /* host silent: 3 s after data, 20 s before any */
+ {
+-    return active && (esp_timer_get_time() - last_rx > (got_data ? 3000000 : 20000000));
++    return active && (dg->stop || esp_timer_get_time() - last_rx > (got_data ? 3000000 : 20000000));
+ }
+ 
+ /* like pdx_bcn_segment(), but it always ends in CONFIG so the stock beacon cycle can never start */
+-static void usb_segment(const pdx_bcn_cfg_t *c, int b)
++static void usb_segment(const pdx_bcn_cfg_t *c, int b, const req_t *q)
+ {
+     pdx_bcn_quick_clear();
+     const uint32_t fk = b == 0 ? c->f13_khz : c->f6_khz;
+@@ -250,7 +353,7 @@
+     pdx_rf_live_source(b == 0 ? 1 : 0, c->call, prov);
+     pdx_rf_live_overlay(c->call, ftxt);
+     pdx_rf_set_ppm(c->ppm_x100);
+-    if (!pdx_rf_tune_khz(fk)) { printf("USB ERR frequenza\n"); fflush(stdout); pdx_bcn_reboot(PDX_BCN_BOOT_CONFIG, b, 1); }
++    if (!pdx_rf_tune_khz(fk)) { printf("USB ERR frequenza\n"); fflush(stdout); if (q->src == SRC_UART) link_say("\nC5:ERR frequency\n"); pdx_bcn_reboot(PDX_BCN_BOOT_CONFIG, b, 1); }
+     printf("USB TX %s %" PRIu32 ".%03" PRIu32 " MHz SR %" PRIu32 " amp %d\n", b == 0 ? "13cm" : "6cm",
+            fk / 1000u, fk % 1000u, c->sr, (int)c->amp);
+     fflush(stdout);
+@@ -270,7 +373,7 @@
+     usb_serial_jtag_ll_disable_intr_mask(0xFFFFFFFFu);
+     usb_serial_jtag_ll_clr_intsts_mask(0xFFFFFFFFu);
+     pdx_stream_res_t r;
+-    const char *e = pdx_rf_s2live(c->sr, c->amp, 0x7FFFFFFFu, 50, 0, 0, &r);   /* the engine caps the duration */
++    const char *e = pdx_rf_s2live(c->sr, c->amp, 0x7FFFFFFFu, 50, 0, q->dry, &r);   /* the engine caps the duration */
+     usb_serial_jtag_ll_disable_intr_mask(0xFFFFFFFFu);
+     pdx_led_idle();
+     pdx_bcn_route(c, b, false);
+@@ -299,14 +402,22 @@
+     fflush(stdout);
+     vTaskDelay(pdMS_TO_TICKS(50));
+     /* the engine caps one TX at ~2 min: if the host is still streaming, carry on with a fresh segment */
+-    if (!e && !r.stopped && !pdx_usb_want_stop() && req_save()) pdx_bcn_reboot(PDX_BCN_BOOT_LAB, b, 1);
++    if (!e && !r.stopped && !pdx_usb_want_stop() && req_save(q)) {
++        if (q->src == SRC_UART) link_say("\nC5:SEG\n");
++        pdx_bcn_reboot(PDX_BCN_BOOT_LAB, b, 1);
++    }
++    if (q->src == SRC_UART) link_say(e ? "\nC5:ERR %s\n" : "\nC5:END\n", e ? e : "");
+     pdx_bcn_reboot(PDX_BCN_BOOT_CONFIG, b, 1);
+ }
+ 
+ void pdx_usb_run_if_pending(const pdx_bcn_cfg_t *c)
+ {
+-    if (!req_take()) return;
+-    cfg = *c; band = (int)req.band;
++    req_t *q = malloc(sizeof *q);
++    pdx_bcn_cfg_t *cf = malloc(sizeof *cf);
++    if (!q || !cf || !req_take(q)) { free(q); free(cf); return; }
++#define req (*q)
++#define cfg (*cf)
++    cfg = *c; const int band = (int)req.band;
+     strncpy(cfg.call, req.call, sizeof cfg.call - 1); cfg.call[sizeof cfg.call - 1] = 0;
+     if (band == 0) cfg.f13_khz = req.khz; else cfg.f6_khz = req.khz;
+     cfg.sr = req.sr; cfg.amp = req.amp; cfg.bands = (uint8_t)(1u << band);
+@@ -327,7 +438,12 @@
+     rbuf = calloc(1, 2048); rlen = 0;
+     if (!ring || !dg) { printf("ERR USB: RAM a basso consumo insufficiente (liberi %u B)\n", dg ? (unsigned)dg->lp_free0 : 0u); fflush(stdout); pdx_bcn_reboot(PDX_BCN_BOOT_CONFIG, band, 1); }
+     dg->t0 = dg->now = esp_timer_get_time();
++    dg->src = req.src;
++    if (req.src == SRC_UART) link_init();
+     rd = wr = 0; got_data = false; last_rx = esp_timer_get_time(); active = true;
+     printf("USB READY\n"); fflush(stdout);
+-    usb_segment(&cfg, band);                  /* never returns */
++    if (req.src == SRC_UART) link_say("\nC5:READY\n");
++    usb_segment(&cfg, band, q);                  /* never returns */
++#undef req
++#undef cfg
+ }
