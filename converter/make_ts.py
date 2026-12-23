@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""make_ts.py - turns videos, pictures and test cards into .ts files for the C5CYD player's uSD card.  GPL-3.0
+The video, sound and bit-rate settings are those of the C5CAST panel (H.265 + AAC, DVB-S2 QPSK 3/4 with pilots).
+
+Needs Python 3 and ffmpeg (Windows:  winget install Gyan.FFmpeg   /  Pi or Linux:  sudo apt install ffmpeg).
+
+  python make_ts.py                                      asks what it needs
+  python make_ts.py --call MYCALL holiday.mp4 shack.jpg
+  python make_ts.py --call MYCALL --card bars --card moving
+  python make_ts.py --call MYCALL --sr 125 --seconds 20 *.jpg
+"""
+import argparse, glob, os, re, shutil, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PICS = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff")
+CARDS = {"bars": "smptebars=size={w}x{h}:rate={f}", "moving": "testsrc2=size={w}x{h}:rate={f}"}
+
+def find_ffmpeg():
+    for p in (os.environ.get("FFMPEG"), os.path.join(HERE, "ffmpeg.exe"), os.path.join(HERE, "ffmpeg", "bin", "ffmpeg.exe"), shutil.which("ffmpeg")):
+        if p and os.path.isfile(p): return p
+    sys.exit("ffmpeg was not found. Windows: winget install Gyan.FFmpeg    Pi / Linux: sudo apt install ffmpeg")
+
+def font():
+    for f in ("C:/Windows/Fonts/arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+              "/System/Library/Fonts/Supplemental/Arial.ttf"):
+        if os.path.isfile(f): return f.replace(":", "\\:")
+    return None
+
+def rates(sr):
+    """symbol rate in kS -> width, height, frames/s, TS bit rate, video bit rate, sound bit rate (as c5cast.py)"""
+    w, h, f = (640, 360, 25) if sr >= 333 else (480, 270, 15) if sr >= 250 else (320, 180, 10)
+    ts = int(int(sr * 1000 * 48128 / 33282) * (0.80 if sr >= 333 else 1.0))
+    return w, h, f, ts, int(ts * 0.82) - 16000, 16000
+
+def fill(path, ts, seconds):
+    """ffmpeg can end a still picture a little early: fill the file up, so that its length in time is right when it is repeated"""
+    short = round(seconds * ts / 1504) - os.path.getsize(path) // 188
+    if short > 0:
+        with open(path, "ab") as f: f.write((b"\x47\x1f\xff\x10" + b"\xff" * 184) * short)
+
+def convert(ff, src, out, call, sr, seconds, card=None, preset="medium"):
+    w, h, f, ts, vid, aud = rates(sr)
+    cmd = [ff, "-hide_banner", "-loglevel", "error", "-stats", "-y"]
+    has_sound = False
+    if card: cmd += ["-f", "lavfi", "-i", CARDS[card].format(w=w, h=h, f=f)]; limit = seconds
+    elif src.lower().endswith(PICS): cmd += ["-loop", "1", "-framerate", str(f), "-i", src]; limit = seconds
+    else:
+        info = subprocess.run([ff, "-hide_banner", "-i", src], capture_output=True).stderr.decode(errors="replace")
+        if "Video:" not in info: print(f"  skipped, no picture in it: {src}"); return False
+        has_sound = "Audio:" in info; cmd += ["-i", src]; limit = None
+    if card: cmd += ["-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=24000,volume=0.2"]
+    elif not has_sound: cmd += ["-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono"]
+    vf = f"fps={f},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+    fo = font()
+    if fo: vf += f",drawtext=fontfile='{fo}':text='{call}':x=8:y=8:fontsize={h//12}:fontcolor=white:box=1:boxcolor=black@0.5"
+    else: print("  note: no font found, so your callsign is only in the programme name, not in the picture")
+    cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_sound else "1:a:0", "-vf", vf]
+    cmd += ["-t", str(limit)] if limit else ["-shortest"]
+    cmd += ["-c:v", "libx265", "-preset", preset, "-b:v", str(vid), "-x265-params",
+            f"keyint={f*2}:open-gop=0:vbv-maxrate={vid//1000}:vbv-bufsize={vid//2000}:repeat-headers=1:log-level=error",
+            "-c:a", "aac", "-b:a", str(aud), "-ar", "24000", "-ac", "1",
+            "-f", "mpegts", "-muxrate", str(ts), "-pcr_period", "80" if sr < 250 else "40", "-pat_period", "0.2", "-mpegts_service_id", "1",
+            "-metadata", f"service_name={call}", "-metadata", f"service_provider={call}", out]
+    if subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode or not os.path.isfile(out) or os.path.getsize(out) < 188 * 100:
+        print(f"  FAILED: {src or card}"); return False
+    if limit: fill(out, ts, limit)
+    print(f"  {out}   {os.path.getsize(out)/1e6:.1f} MB, plays at {sr} kS or more"); return True
+
+def main():
+    ap = argparse.ArgumentParser(description="Make .ts files for the C5CYD player")
+    ap.add_argument("files", nargs="*", help="videos and pictures")
+    ap.add_argument("--call", help="your callsign (shown in the picture and as the programme name)")
+    ap.add_argument("--sr", type=int, choices=(125, 250, 333), help="lowest symbol rate you will use, in kS (default 250)")
+    ap.add_argument("--card", action="append", choices=sorted(CARDS), default=[], help="make a test card with a 1 kHz tone")
+    ap.add_argument("--seconds", type=int, default=30, help="length of pictures and test cards (default 30)")
+    ap.add_argument("--out", default=".", help="folder to write to, for example the uSD card")
+    ap.add_argument("--preset", default="medium", help="x265 preset: slower = better picture, faster = less waiting")
+    a = ap.parse_args(); asked = False
+    if not a.files and not a.card:
+        asked = True; print("Files for the C5CYD player\n")
+        a.call = a.call or input("Your callsign: ")
+        a.sr = a.sr or int(input("Lowest symbol rate you will use, 125, 250 or 333 [250]: ") or 250)
+        t = input("Video or picture file (drag it here), or press Enter for the two test cards: ").strip().strip("\"'& ")
+        if t: a.files = [t]
+        else: a.card = ["bars", "moving"]
+        a.out = input("Folder to write to, for example D:\\ for the uSD card [this folder]: ").strip().strip('"') or "."
+    call = re.sub(r"[^A-Z0-9/]", "", (a.call or "").upper())
+    if not call: sys.exit("A callsign is needed: --call MYCALL")
+    sr = a.sr or 250
+    if sr not in (125, 250, 333): sys.exit("The symbol rate must be 125, 250 or 333")
+    if a.seconds < 5: sys.exit("Use at least 5 seconds")
+    ff = find_ffmpeg(); os.makedirs(a.out, exist_ok=True); bad = 0
+    files = [g for f in a.files for g in (sorted(glob.glob(f)) or [f])]
+    for c in a.card: bad += not convert(ff, None, os.path.join(a.out, f"testcard_{c}_{sr}.ts"), call, sr, a.seconds, card=c, preset=a.preset)
+    for f in files:
+        if not os.path.isfile(f): print(f"  not found: {f}"); bad += 1; continue
+        name = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(f))[0])[:45]
+        print(f); bad += not convert(ff, f, os.path.join(a.out, f"{name}_{sr}.ts"), call, sr, a.seconds, preset=a.preset)
+    if asked: input("\nPress Enter to close")
+    sys.exit(1 if bad else 0)
+
+if __name__ == "__main__": main()

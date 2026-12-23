@@ -1,1 +1,136 @@
-# C5_CYD_What-if-
+# C5CYD: DATV from a Cheap Yellow Display and an ESP32-C5
+
+Play videos, pictures and test cards from a Cheap Yellow Display (CYD) through a Waveshare ESP32-C5-Zero, as a DVB-S2 amateur television signal on 13 cm or 6 cm. The CYD is the touch-screen player. The C5 does the DVB-S2 coding and transmits a few milliwatts. No PC or Raspberry Pi is needed while transmitting.
+
+## [Flash both boards from your browser](https://radiogareth.github.io/C5_CYD_What-if-/flasher/)
+
+Use Chrome or Edge on a computer. There is nothing to install.
+
+![The CYD's main screen, the screen while transmitting, and the file list](docs/screens.png)
+
+## Status: beta (0.5)
+
+| Working on real boards | Not proven on real boards yet |
+|---|---|
+| Flashing both boards | Playing files from the uSD card |
+| The serial link between them | Wi-Fi setup, clock and settings page |
+| RF output, received on 13 and 6 cm at 250 kS | 333 kS |
+| | The start-up photo and the built-in photo to transmit, new in 0.5 |
+
+Reports of what works and what doesn't are welcome under [Issues](https://github.com/radiogareth/C5_CYD_What-if-/issues).
+
+**For licensed radio amateurs only.** You are responsible for staying inside your licence and band plan. Start with a dummy load. The output needs a filter before any amplifier.
+
+## What you need
+
+- A CYD, type **ESP32-2432S028R**
+- A **Waveshare ESP32-C5-Zero**
+- Two USB data leads and four short wires
+- Optional: a uSD card, formatted FAT32. Test cards and a photo are built in, so you can start without one.
+
+## 1. Flash the boards
+
+Open the [flasher page](https://radiogareth.github.io/C5_CYD_What-if-/flasher/) and follow it for each board.
+
+- **C5:** choose the port called "USB JTAG/serial debug unit". If it is not listed, hold BOOT while plugging it in.
+- **CYD:** choose the "CH340" or "USB Serial" port. If it cannot connect, hold BOOT while it tries.
+
+To flash without the internet, press **Code > Download ZIP** above, unpack it and run `python flasher/start-flasher.py`.
+
+## 2. Wire them together
+
+Do this with the power off.
+
+| CYD | ESP32-C5-Zero | Job |
+|---|---|---|
+| GND (CN1) | GND | common ground |
+| IO27 (CN1) | GP12 | stream to the C5 |
+| IO22 (CN1) | GP11 | replies |
+| IO35 (P3) | GP9 | send / wait |
+
+Power each board from its own USB lead. Do not join the 3.3 V or 5 V pins.
+
+## 3. First run
+
+1. The top right corner of the CYD should say **C5 ready** with a green dot. If not, check the wires.
+2. In **Settings**, enter your callsign and turn **Test mode** on. Test mode runs everything but keeps the C5's RF stage off.
+3. Choose "Built-in test card 250 kS", raise the level from 0, press Start and leave it for a few minutes. "C5 padding" should stay near 0 %.
+4. Turn Test mode off and repeat into a dummy load with a receiver near by, starting with a low level.
+
+If the touch is off, hold the screen during start-up to calibrate it. If the colours look like a negative, use **Settings > Swap colours**.
+
+![The built-in photo as transmitted at 250 kS, with a yellow marker that moves to show the picture is live](docs/transmitted-250kS.jpg)
+
+## 4. Make your own files for the uSD card
+
+You need Python 3 and ffmpeg on a PC or Pi.
+
+```
+python converter/make_ts.py
+python converter/make_ts.py --call MYCALL --card bars --card moving clip.mp4 photo.jpg
+```
+
+The first form asks what it needs. Copy the `.ts` files to the top folder of the card. A 250 kS file also plays at 333 kS, but not at 125 kS. Each picture becomes a 30 second file (`--seconds` changes it), so "Repeat all files" makes a slide show.
+
+## 5. Wi-Fi, clock and settings page (optional)
+
+1. On the CYD, open **Settings > Wi-Fi, time and settings page > Choose network**. Scan the code with a phone, or join `C5CYD-setup` with the password on the screen.
+2. The page should open by itself; if not, go to `http://192.168.4.1`. Pick your network, type its password and press "Save and connect".
+3. After that the page is at `http://c5cyd.local`, or at the address on the CYD's Wi-Fi screen.
+
+The CYD only uses 2.4 GHz Wi-Fi, and switches it off while transmitting. The level, start and stop are only on the CYD's screen. The Wi-Fi password is stored in the CYD without encryption, and anyone on your home network can open the settings page.
+
+## 6. Put your own pictures in the CYD (optional)
+
+```
+python converter/make_media.py --photo shack.jpg --video clip.mp4 --tx shack.jpg --name "My shack"
+```
+
+`--photo` and `--video` are shown when the CYD starts. `--tx` adds a picture to transmit at 125, 250 and 333 kS. Any of the three can be left out. Then run `python flasher/start-flasher.py` and flash the CYD from your own copy; the online flasher only has the standard pictures.
+
+`python converter/make_media.py --remove` takes the pictures out again.
+
+## Building it yourself
+
+### CYD, with the Arduino IDE
+
+> [!IMPORTANT]
+> Set **Tools > Partition Scheme > Huge APP (3MB No OTA/1MB SPIFFS)** before you compile. With the default scheme the build stops with "Sketch too big".
+
+1. Install the board package "esp32 by Espressif Systems" (tested with 3.3.13) and the library "LovyanGFX".
+2. Open `cyd-player/C5CYD/C5CYD.ino` and choose the board "ESP32 Dev Module".
+3. Set the partition scheme as above, then Upload.
+
+The Arduino IDE does not write the start-up photo or the photo to transmit; those come from the flasher page. The pins are in `config.h`.
+
+### C5, with ESP-IDF
+
+The C5 firmware is not an Arduino sketch. With ESP-IDF 6.1.1:
+
+```
+cd c5-firmware/source
+idf.py set-target esp32c5
+idf.py build
+```
+
+`c5-firmware/changes-from-C5CAST-0.3.diff` shows what was changed from C5Cast 0.3.
+
+## Good to know
+
+- Frequencies start at 2330 and 5665 MHz. The orange note on the screen is only about the UK band plan.
+- The level always starts at 0. The C5 stops by itself 3 seconds after the CYD goes quiet.
+- The built-in cards are 10 second loops, so leave the repeat button on "Repeat this file". Your callsign is sent as the programme name and is not in the picture.
+- The C5 restarts its transmitter every 15 minutes, with a short gap.
+- "Filler frames" are a normal part of DVB-S2 and receivers skip them. Expect about 10 a minute at 125 kS, 20 at 250 kS and 1200 at 333 kS. Many more means that data is arriving late.
+- When idle, the C5 still offers the original beacon's Wi-Fi dashboard, `C5_13-6CM_BEACON`, with the default password `pdxbeacon`. Change the password there if others are in range.
+- The C5 still works over USB with the C5Cast panel on a PC or Raspberry Pi.
+
+## Credits and licences
+
+This project is [GPL-3.0](LICENSE) and stands on other people's work:
+
+- **[ESP32-C5 13/6 cm DATV beacon](https://github.com/Photoluis/ESP32-C5_13-6CM_pdx-datv-beacon)** by Luigi D'Arcangelo, IZ7PDX (Photoluis), GPL-3.0. It is the heart of the C5 firmware: the DVB-S2 encoder and the use of the Wi-Fi radio as a modulator.
+- **[C5Cast 0.3](http://www.g8lce.com/c5cast.html)**, GPL-3.0, which added live streaming into the C5 and is the direct starting point of this firmware.
+- [ESP Web Tools](https://github.com/esphome/esp-web-tools), Apache-2.0, in `flasher/esp-web-tools`.
+- [LovyanGFX](https://github.com/lovyan03/LovyanGFX), in the CYD firmware ([licence](docs/LovyanGFX-license.txt)).
+- The [Arduino core for ESP32](https://github.com/espressif/arduino-esp32), LGPL-2.1, and [ESP-IDF](https://github.com/espressif/esp-idf), Apache-2.0.

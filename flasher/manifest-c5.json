@@ -1,0 +1,32 @@
+{
+  "name": "C5CAST with serial link (ESP32-C5-Zero)",
+  "version": "LINK-1",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-C5",
+      "parts": [
+        {
+          "path": "c5/bootloader.bin",
+          "offset": 8192
+        },
+        {
+          "path": "c5/partition-table.bin",
+          "offset": 32768
+        },
+        {
+          "path": "c5/c5cast-link.bin",
+          "offset": 65536
+        },
+        {
+          "path": "c5/testcard_333k.bin",
+          "offset": 2686976
+        },
+        {
+          "path": "c5/testcard_low_125k.bin",
+          "offset": 3407872
+        }
+      ]
+    }
+  ]
+}

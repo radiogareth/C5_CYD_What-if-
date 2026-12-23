@@ -1,0 +1,32 @@
+{
+  "name": "C5CYD player (ESP32-2432S028R)",
+  "version": "0.5",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [
+        {
+          "path": "cyd/bootloader.bin",
+          "offset": 4096
+        },
+        {
+          "path": "cyd/partitions.bin",
+          "offset": 32768
+        },
+        {
+          "path": "cyd/boot_app0.bin",
+          "offset": 57344
+        },
+        {
+          "path": "cyd/c5cyd.bin",
+          "offset": 65536
+        },
+        {
+          "path": "cyd/media.bin",
+          "offset": 2621440
+        }
+      ]
+    }
+  ]
+}
