@@ -63,7 +63,11 @@ If the touch is off, hold the screen during start-up to calibrate it. If the col
 
 ## 4. Make your own files for the uSD card
 
-You need Python 3 and ffmpeg on a PC or Pi.
+**Windows, with nothing else to install:** download the C5CYD Converter zip from [Releases](https://github.com/radiogareth/C5_CYD_What-if-/releases), unpack it and open `C5CYD Converter.exe`. Windows warns that it is not signed: choose **More info > Run anyway**. Drop in videos and pictures, pick where a video starts and how long it runs, and press Convert. **Play result** shows what will be transmitted.
+
+![The converter's window](docs/converter.png)
+
+**From the source, on a PC or Pi:** you need Python 3 and ffmpeg. `python converter/converter_app.py` opens the same window; `pip install tkinterdnd2` adds drag and drop, and a Pi also needs `sudo apt install python3-tk`. There is a command line version too:
 
 ```
 python converter/make_ts.py

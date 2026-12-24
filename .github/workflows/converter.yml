@@ -1,0 +1,63 @@
+name: Converter for Windows
+# Builds "C5CYD Converter" with Python and ffmpeg inside, and tests it on Windows.
+# On main it also publishes the zip under Releases, once for each VERSION in converter_app.py.
+on:
+  push:
+    paths: ["converter/**", ".github/workflows/converter.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FFMPEG: https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build-shared.zip
+  FFMPEG_SHA256: 9f28727e8b472a04c1d2e520aaa425dca82721b995139b35710091130ea6e699
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - name: Get ffmpeg
+        run: |
+          curl -sSfL -o ffmpeg.zip "$FFMPEG"
+          echo "$FFMPEG_SHA256 *ffmpeg.zip" | sha256sum -c
+          unzip -q ffmpeg.zip && mv ffmpeg-*-shared ffmpeg-kit
+          mkdir converter/ffmpeg && cp ffmpeg-kit/bin/ffmpeg.exe ffmpeg-kit/bin/ffplay.exe ffmpeg-kit/bin/*.dll ffmpeg-kit/LICENSE* ffmpeg-kit/README* converter/ffmpeg/
+      - run: pip install tkinterdnd2==0.7.0 pyinstaller==6.22.3
+      - name: Test the converter
+        run: python converter/test_converter.py -v
+        env: {FFMPEG: ""}
+      - name: Build
+        run: >
+          pyinstaller --noconfirm --windowed --name "C5CYD Converter" --collect-all tkinterdnd2
+          --add-data "converter/ffmpeg;ffmpeg" converter/converter_app.py
+      - name: Check the finished program
+        shell: pwsh
+        run: |
+          $p = Start-Process "dist/C5CYD Converter/C5CYD Converter.exe" -ArgumentList "--check" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "The program did not finish its check" }
+          if ($p.ExitCode -ne 0) { throw "The check failed: $($p.ExitCode)" }
+      - run: cp LICENSE converter/WINDOWS.txt "dist/C5CYD Converter/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: C5CYD-Converter-Windows
+          path: dist/
+          if-no-files-found: error
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: {contents: write}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: C5CYD-Converter-Windows, path: dist}
+      - name: Publish, unless this version is already there
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          v=$(sed -n 's/.*VERSION = .*"\([0-9.]*\)"$/\1/p' converter/converter_app.py); test -n "$v"
+          if gh release view "converter-$v" >/dev/null 2>&1; then echo "converter-$v is already published"; exit 0; fi
+          (cd dist && zip -qr "../C5CYD-Converter-$v-Windows.zip" .)
+          gh release create "converter-$v" "C5CYD-Converter-$v-Windows.zip" --target "$GITHUB_SHA" --prerelease --title "C5CYD Converter $v (beta)" --notes-file converter/WINDOWS.txt
