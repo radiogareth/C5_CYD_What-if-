@@ -23,7 +23,7 @@ jobs:
         run: |
           curl -sSfL -o ffmpeg.zip "$FFMPEG"
           echo "$FFMPEG_SHA256 *ffmpeg.zip" | sha256sum -c
-          unzip -q ffmpeg.zip && mv ffmpeg-*-shared ffmpeg-kit
+          7z x -y ffmpeg.zip >/dev/null && mv ffmpeg-*-shared ffmpeg-kit
           mkdir converter/ffmpeg && cp ffmpeg-kit/bin/ffmpeg.exe ffmpeg-kit/bin/ffplay.exe ffmpeg-kit/bin/*.dll ffmpeg-kit/LICENSE* ffmpeg-kit/README* converter/ffmpeg/
       - run: pip install tkinterdnd2==0.7.0 pyinstaller==6.22.3
       - name: Test the converter
