@@ -1,0 +1,9 @@
+C5CYD Converter (beta) turns videos, pictures and test cards into .ts files for the CYD player's uSD card.
+
+1. Unpack the whole zip to a folder.
+2. Open "C5CYD Converter.exe". Windows may say it protected your PC, because the program is not signed: choose "More info", then "Run anyway".
+3. Type your callsign, drop in your files and press Convert.
+4. Copy the .ts files to the top folder of a FAT32 uSD card, or save straight to the card.
+
+Nothing else needs installing. Source and help: https://github.com/radiogareth/C5_CYD_What-if-
+Licence: GPL-3.0. ffmpeg 7.1.1 by the FFmpeg project (GPL-3.0) is in _internal/ffmpeg, built by gyan.dev; its source is at https://github.com/FFmpeg/FFmpeg/tree/n7.1.1

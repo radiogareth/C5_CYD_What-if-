@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """make_ts.py - turns videos, pictures and test cards into .ts files for the C5CYD player's uSD card.  GPL-3.0
+There is a windowed version too: converter_app.py.
 The video, sound and bit-rate settings are those of the C5CAST panel (H.265 + AAC, DVB-S2 QPSK 3/4 with pilots).
 
 Needs Python 3 and ffmpeg (Windows:  winget install Gyan.FFmpeg   /  Pi or Linux:  sudo apt install ffmpeg).
@@ -38,33 +39,49 @@ def fill(path, ts, seconds):
     if short > 0:
         with open(path, "ab") as f: f.write((b"\x47\x1f\xff\x10" + b"\xff" * 184) * short)
 
-def convert(ff, src, out, call, sr, seconds, card=None, preset="medium"):
+def picture_filter(w, h, call, fill=False):
+    """fit the picture to the transmitted size: whole picture with black bars, or filling the screen. call: text in the corner, or None"""
+    fit = f"force_original_aspect_ratio=increase,crop={w}:{h}" if fill else f"force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+    vf = f"scale={w}:{h}:{fit},setsar=1,format=yuv420p"; fo = font()
+    if call and fo: vf += f",drawtext=fontfile='{fo}':text='{call}':x=8:y=8:fontsize={h//12}:fontcolor=white:box=1:boxcolor=black@0.5"
+    return vf
+
+def command(ff, src, out, call, sr, card=None, still=False, has_sound=False, start=0, limit=None, preset="medium", fill=False, show_call=True, stats=("-stats",)):
+    """the ffmpeg command that makes one file. limit: length in seconds, None = to the end of the video"""
     w, h, f, ts, vid, aud = rates(sr)
-    cmd = [ff, "-hide_banner", "-loglevel", "error", "-stats", "-y"]
-    has_sound = False
-    if card: cmd += ["-f", "lavfi", "-i", CARDS[card].format(w=w, h=h, f=f)]; limit = seconds
-    elif src.lower().endswith(PICS): cmd += ["-loop", "1", "-framerate", str(f), "-i", src]; limit = seconds
+    cmd = [ff, "-hide_banner", "-loglevel", "error", *stats, "-y"]
+    if card: cmd += ["-f", "lavfi", "-i", CARDS[card].format(w=w, h=h, f=f), "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=24000,volume=0.2"]
     else:
-        info = subprocess.run([ff, "-hide_banner", "-i", src], capture_output=True).stderr.decode(errors="replace")
-        if "Video:" not in info: print(f"  skipped, no picture in it: {src}"); return False
-        has_sound = "Audio:" in info; cmd += ["-i", src]; limit = None
-    if card: cmd += ["-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=24000,volume=0.2"]
-    elif not has_sound: cmd += ["-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono"]
-    vf = f"fps={f},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
-    fo = font()
-    if fo: vf += f",drawtext=fontfile='{fo}':text='{call}':x=8:y=8:fontsize={h//12}:fontcolor=white:box=1:boxcolor=black@0.5"
-    else: print("  note: no font found, so your callsign is only in the programme name, not in the picture")
-    cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_sound else "1:a:0", "-vf", vf]
-    cmd += ["-t", str(limit)] if limit else ["-shortest"]
-    cmd += ["-c:v", "libx265", "-preset", preset, "-b:v", str(vid), "-x265-params",
+        if still: cmd += ["-loop", "1", "-framerate", str(f)]
+        elif start: cmd += ["-ss", f"{start:.3f}"]
+        cmd += ["-i", src]
+        if not has_sound: cmd += ["-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono"]
+    cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_sound else "1:a:0", "-vf", f"fps={f}," + picture_filter(w, h, call if show_call else None, fill)]
+    if has_sound: cmd += ["-af", "apad"]                              # sound that ends early must not cut the picture short
+    if limit: cmd += ["-t", f"{limit:.3f}"]
+    if not (card or still): cmd += ["-shortest"]
+    return cmd + ["-c:v", "libx265", "-preset", preset, "-b:v", str(vid), "-x265-params",
             f"keyint={f*2}:open-gop=0:vbv-maxrate={vid//1000}:vbv-bufsize={vid//2000}:repeat-headers=1:log-level=error",
             "-c:a", "aac", "-b:a", str(aud), "-ar", "24000", "-ac", "1",
             "-f", "mpegts", "-muxrate", str(ts), "-pcr_period", "80" if sr < 250 else "40", "-pat_period", "0.2", "-mpegts_service_id", "1",
             "-metadata", f"service_name={call}", "-metadata", f"service_provider={call}", out]
+
+def convert(ff, src, out, call, sr, seconds, card=None, preset="medium"):
+    still = not card and src.lower().endswith(PICS); has_sound = False
+    if not card and not still:
+        info = subprocess.run([ff, "-hide_banner", "-i", src], capture_output=True, stdin=subprocess.DEVNULL).stderr.decode(errors="replace")
+        if "Video:" not in info: print(f"  skipped, no picture in it: {src}"); return False
+        has_sound = "Audio:" in info
+    limit = seconds if card or still else None
+    if not font(): print("  note: no font found, so your callsign is only in the programme name, not in the picture")
+    cmd = command(ff, src, out, call, sr, card, still, has_sound, limit=limit, preset=preset)
     if subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode or not os.path.isfile(out) or os.path.getsize(out) < 188 * 100:
         print(f"  FAILED: {src or card}"); return False
-    if limit: fill(out, ts, limit)
+    if limit: fill(out, rates(sr)[3], limit)
     print(f"  {out}   {os.path.getsize(out)/1e6:.1f} MB, plays at {sr} kS or more"); return True
+
+def clean_call(text): return re.sub(r"[^A-Z0-9/]", "", (text or "").upper())
+def clean_name(path): return re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(path))[0])[:45]
 
 def main():
     ap = argparse.ArgumentParser(description="Make .ts files for the C5CYD player")
@@ -84,7 +101,7 @@ def main():
         if t: a.files = [t]
         else: a.card = ["bars", "moving"]
         a.out = input("Folder to write to, for example D:\\ for the uSD card [this folder]: ").strip().strip('"') or "."
-    call = re.sub(r"[^A-Z0-9/]", "", (a.call or "").upper())
+    call = clean_call(a.call)
     if not call: sys.exit("A callsign is needed: --call MYCALL")
     sr = a.sr or 250
     if sr not in (125, 250, 333): sys.exit("The symbol rate must be 125, 250 or 333")
@@ -94,7 +111,7 @@ def main():
     for c in a.card: bad += not convert(ff, None, os.path.join(a.out, f"testcard_{c}_{sr}.ts"), call, sr, a.seconds, card=c, preset=a.preset)
     for f in files:
         if not os.path.isfile(f): print(f"  not found: {f}"); bad += 1; continue
-        name = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(f))[0])[:45]
+        name = clean_name(f)
         print(f); bad += not convert(ff, f, os.path.join(a.out, f"{name}_{sr}.ts"), call, sr, a.seconds, preset=a.preset)
     if asked: input("\nPress Enter to close")
     sys.exit(1 if bad else 0)
