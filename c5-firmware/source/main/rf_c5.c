@@ -800,7 +800,7 @@ static void qpsk_build(int amp)                 /* due passate: niente tabella f
         for (unsigned h = 0; h < 256; h++) qpsk_t[p][h] = (uint16_t)((int)lroundf(qpsk_sum(p, h) / vmax * amp) & 0x3FF);
 }
 
-static IRAM_ATTR __attribute__((noinline)) void qpsk_gen(uint32_t *d, uint32_t cnt)
+static __attribute__((noinline)) void qpsk_gen(uint32_t *d, uint32_t cnt)   /* bench test only: in flash */
 {
     uint32_t p = qg.p, hi = qg.hi, hq = qg.hq, lfsr = qg.lfsr;
     const uint32_t hold = qg.hold, ns = qsps;
@@ -837,7 +837,7 @@ static uint32_t sym_n, sym_pos, sym_qinv;
  * salto di 1/120 di simbolo). fx.rem/fx.w = copie del campione rimaste da scrivere nel banco successivo. */
 static struct { uint32_t acc, fr, sr, rem, w; } fx;
 
-static IRAM_ATTR __attribute__((noinline)) void qpsk_gen_sym(uint32_t *d, uint32_t cnt)
+static __attribute__((noinline)) void qpsk_gen_sym(uint32_t *d, uint32_t cnt)   /* bench test only: in flash */
 {
     uint32_t p = qg.p, hi = qg.hi, hq = qg.hq, pos = sym_pos;
     const uint32_t n = sym_n, qx = sym_qinv, ns = qsps, hold = qg.hold;
@@ -902,6 +902,7 @@ static struct {
     uint8_t prev_crc;
     uint8_t pkt[188];
     uint32_t frames, dummies, step_max, steps;
+    uint32_t enc, t_fd;                        /* 333 kS: CPU cycles from a full data field to a finished frame (0 = no stuffing) */
     uint32_t st_max[8], st_kcyc[8], st_n[8];   /* per fase: 0 nuovo campo, 1 pacchetti, 2+ job (scr, bch, ldpc, par, xor) */
 } lv;
 
@@ -923,8 +924,17 @@ static __attribute__((noinline)) bool live_producer_step(void)   /* in flash: no
         for (int n = 0; n < 1 && lv.fpos < lv.nb; n++) {
             if (lv.pkt_pos == 188u) {
                 uint8_t raw[188];
-                { extern bool pdx_usb_ready(void); if (!pdx_usb_ready()) return false; }   /* USB: wait for data instead of padding with nulls */
-                pdx_mux_next(&live_mux, raw);
+                extern bool pdx_usb_ready(void);
+                if (pdx_usb_ready()) pdx_mux_next(&live_mux, raw);
+                else {                                     /* USB / serial: wait for data instead of padding with nulls ... */
+                    if (!lv.enc || lv.enc > 19200000u) return false;     /* too slow for it (80 ms of 100): wait as before */
+                    /* ... but at 333 kS only as long as this frame can still be finished in time. A late frame costs DUMMY frames, about
+                     * 20 a second, and receivers were seen to lose the picture; a frame topped up with null packets costs nothing */
+                    const uint32_t left = (live_map.nsym - live_map.k) * 720u;      /* 240 MHz / 333 kS */
+                    if (left > lv.enc + (lv.nb - lv.fpos) * 128u) return false;
+                    raw[0] = 0x47; raw[1] = 0x1F; raw[2] = 0xFF; raw[3] = 0x10;
+                    memset(raw + 4, 0xFF, 184);
+                }
                 lv.pkt[0] = lv.prev_crc;
                 memcpy(lv.pkt + 1, raw + 1, 187);
                 lv.prev_crc = pdx_s2_crc8(raw + 1, 187);
@@ -939,12 +949,18 @@ static __attribute__((noinline)) bool live_producer_step(void)   /* in flash: no
         if (lv.fpos == lv.nb) {
             pdx_s2l_job_start(&live_job, &live_s2, cw, lv.syncd);
             lv.pstage = 2;
+            lv.t_fd = esp_cpu_get_cycle_count();
         }
         return true;
     }
     if (pdx_s2l_job_step(&live_job)) {
         lv.ready = 1;
         lv.pstage = 0;
+        if (lv.enc) {                                      /* longest recent time, slowly forgotten, + 1/16 */
+            uint32_t e = esp_cpu_get_cycle_count() - lv.t_fd;
+            e += e >> 4;
+            lv.enc = e > lv.enc ? e : lv.enc - ((lv.enc - e) >> 3);
+        }
         lv.frames++;
     }
     return true;
@@ -1010,6 +1026,48 @@ static IRAM_ATTR __attribute__((noinline)) void qpsk_gen_live(uint32_t *d, uint3
     fx.acc = acc; fx.rem = rem; fx.w = w;
 }
 
+/* The same for 333 kS alone (15 phases x 8 words): whole symbols in one plain loop, sample for sample what qpsk_gen_live() makes, in far fewer
+ * cycles. The time saved goes to the frame builder. The other symbol rates keep using the function above. */
+static IRAM_ATTR __attribute__((noinline)) void qpsk_gen_333(uint32_t *d, uint32_t cnt)
+{
+    uint32_t *const end = d + cnt;
+    uint32_t p = qg.p;                                     /* 8-word groups of the current symbol already written */
+    uint32_t hi = qg.hi, hq = qg.hq, rem = fx.rem, w = fx.w;
+    while (rem && d < end) { *d++ = w; rem--; }
+    while (d < end) {
+        if (p == 0) {
+            fx.acc += fx.fr;
+            if (fx.acc >= fx.sr) {                         /* one word more */
+                fx.acc -= fx.sr;
+                w = (uint32_t)qpsk_t[0][hi] | ((uint32_t)qpsk_t[0][hq] << 10);
+                *d++ = w;
+                if (d == end) { p = 1; rem = 8u; break; }
+            }
+        }
+        const uint16_t *a = &qpsk_t[p][hi], *b = &qpsk_t[p][hq];
+        const uint32_t room = (uint32_t)(end - d) >> 3, n = 15u - p < room ? 15u - p : room;
+        for (uint32_t *const e = d + 8u * n; d != e; d += 8) {
+            w = (uint32_t)*a | ((uint32_t)*b << 10);
+            a += 256; b += 256;
+            d[0] = w; d[1] = w; d[2] = w; d[3] = w; d[4] = w; d[5] = w; d[6] = w; d[7] = w;
+        }
+        p += n;
+        if (p < 15u && d < end) {                          /* the buffer ends inside a group: the rest goes into the next one */
+            w = (uint32_t)*a | ((uint32_t)*b << 10);
+            rem = 8u;
+            while (d < end) { *d++ = w; rem--; }
+            p++;
+        }
+        if (p == 15u) {
+            p = 0;
+            const uint32_t s = live_next_code();
+            hi = ((hi << 1) | (~s & 1u)) & 255u;
+            hq = ((hq << 1) | ((((~s) >> 1) ^ sym_qinv) & 1u)) & 255u;
+        }
+    }
+    qg.p = p; qg.hi = hi; qg.hq = hq; fx.rem = rem; fx.w = w;
+}
+
 static const uint8_t *ovl_blob[PDX_OVL_FIELDS];          /* strisce della sovrimpressione (ovl_prepare) */
 static uint32_t ovl_len[PDX_OVL_FIELDS];
 
@@ -1036,6 +1094,7 @@ static const char *live_prepare(const uint8_t *es_file, uint32_t sr, const char 
     while (!lv.ready) live_producer_step();
     memset(&live_map, 0, sizeof(live_map));                /* k = nsym = 0: al primo simbolo passa a cw[0] */
     lv.frames = 0;
+    if (sr == 333000u) lv.enc = 14400000u;                 /* 60 ms until measured */
     return NULL;
 }
 
@@ -1050,6 +1109,11 @@ static IRAM_ATTR __attribute__((noinline)) void qpsk_fill(volatile uint32_t *dst
         return;
     }
     if (stream_kind == 3) {
+        if (qg.hold == 8u && qsps == 15u) {
+            qpsk_gen_333(d + n / 2u, n - n / 2u);
+            qpsk_gen_333(d, n / 2u);
+            return;
+        }
         qpsk_gen_live(d + n / 2u, n - n / 2u);
         qpsk_gen_live(d, n / 2u);
         return;

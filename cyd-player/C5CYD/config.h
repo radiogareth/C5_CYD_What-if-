@@ -1,6 +1,6 @@
 // C5CYD - settings you may want to change. GPL-3.0
 #pragma once
-#define APP_VERSION "0.5"
+#define APP_VERSION "0.18-test"
 
 // ---- wires from the CYD to the ESP32-C5-Zero -------------------------------------------------------------
 // CYD GPIO27 (CN1)  -> C5 GP12   stream and commands
@@ -17,7 +17,7 @@
 #define SD_SCK   18
 #define SD_MISO  19
 #define SD_MOSI  23
-#define SD_HZ    20000000
+#define SD_HZ    {8000000, 4000000, 1000000}   // tried in this order: the next one after a read error. A 333 kS file needs under 0.5 MHz
 
 // ---- RGB LED on the back (lit when low) ------------------------------------------------------------------
 #define LED_R 4

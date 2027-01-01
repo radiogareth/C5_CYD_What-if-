@@ -1,6 +1,6 @@
 {
   "name": "C5CYD player (ESP32-2432S028R)",
-  "version": "0.5",
+  "version": "0.18-test",
   "new_install_prompt_erase": true,
   "builds": [
     {

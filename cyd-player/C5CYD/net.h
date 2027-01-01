@@ -53,11 +53,11 @@ static bool fromPage() {                                   // other web sites ca
   web.send(403, "text/plain", "Please use the settings page"); return false;
 }
 static void webState() {
-  String o = "{"; o.reserve(3000); char t[40];
+  String o = "{"; o.reserve(3000 + nFiles * 40); char t[40];
   jkey(o, "version", APP_VERSION); jkey(o, "link", (long)ui.link); jkey(o, "setup", (long)(netState == NET_SETUP)); jkey(o, "ip", netIp); jkey(o, "ssid", wifiSsid);
   clockText(t, sizeof t, "%H:%M:%S  %a %d %b %Y"); jkey(o, "time", t); jkey(o, "tz", tz);
-  jkey(o, "call", ui.call); jkey(o, "band6", (long)ui.band6); jkey(o, "f13", (long)f13); jkey(o, "f6", (long)f6); jkey(o, "sr", (long)ui.sr);
-  jkey(o, "repeat", (long)ui.repeat); jkey(o, "ant", (long)ui.ant); jkey(o, "dry", (long)ui.dry); jkey(o, "file", ui.file); jkey(o, "msg", ui.msg); jkey(o, "trying", (long)trying); jkey(o, "wifi", tryMsg);
+  jkey(o, "call", ui.call); jkey(o, "band6", (long)ui.band6); jkey(o, "f13", (long)f13); jkey(o, "f6", (long)f6); jkey(o, "ofs13", (long)ofsKhz(0)); jkey(o, "ofs6", (long)ofsKhz(1)); jkey(o, "sr", (long)ui.sr);
+  jkey(o, "repeat", (long)(ui.repeat == 1 && ui.kind ? 2 + ui.kind : ui.repeat)); jkey(o, "hold", (long)ui.hold); jkey(o, "ant", (long)ui.ant); jkey(o, "dry", (long)ui.dry); jkey(o, "file", ui.file); jkey(o, "msg", ui.msg); jkey(o, "trying", (long)trying); jkey(o, "wifi", tryMsg);
   o += ",\"files\":["; for (int i = 0; i < nFiles; i++) { if (i) o += ','; jstr(o, names[i]); } o += "]}";
   sendJson(o);
 }
@@ -65,21 +65,30 @@ static void webState() {
 static const char *applySettings() {
   String call = web.arg("call"), z = web.arg("tz"), file = web.arg("file"); call.trim(); call.toUpperCase();
   auto mhz = [](const char *k) { return (uint32_t)(web.arg(k).toDouble() * 1000.0 + 0.5); };
-  uint32_t n13 = mhz("f13"), n6 = mhz("f6"), sr = web.arg("sr").toInt(); int rep = web.arg("repeat").toInt(), ant = web.arg("ant").toInt(), k = -1;
-  for (const char *a : {"call", "tz", "file", "f13", "f6", "sr", "repeat", "ant", "band6", "dry"}) if (!web.hasArg(a)) return "Something is missing: reload the page";
+  uint32_t n13 = mhz("f13"), n6 = mhz("f6"), sr = web.arg("sr").toInt(); int rep = web.arg("repeat").toInt(), ant = web.arg("ant").toInt(), hold = web.arg("hold").toInt(), k = -1;
+  for (const char *a : {"call", "tz", "file", "f13", "f6", "ofs13", "ofs6", "sr", "repeat", "hold", "ant", "band6", "dry"}) if (!web.hasArg(a)) return "Something is missing: reload the page";
   if (call.length() >= sizeof ui.call) return "The callsign is too long";
   for (char c : call) if (!isalnum((uint8_t)c) && c != '/') return "The callsign may only have letters, numbers and /";
   if (n13 < 2300000 || n13 > 2450000) return "The 13 cm frequency must be 2300 to 2450 MHz";
   if (n6 < 5650000 || n6 > 5850000) return "The 6 cm frequency must be 5650 to 5850 MHz";
+  int nOfs[2]; bool newOfs[2];                                // an offset that was not touched keeps its exact value, and its band
+  for (int b = 0; b < 2; b++) {
+    String s = web.arg(b ? "ofs6" : "ofs13"); s.trim(); if (!s.length()) s = "0"; char *end; long v = strtol(s.c_str(), &end, 10);
+    if (*end || labs(v) * 1e9 / (b ? n6 : n13) > OFS_MAX) return b ? "The 6 cm offset must be whole kHz, up to 565" : "The 13 cm offset must be whole kHz, up to 230";
+    nOfs[b] = v; newOfs[b] = v != ofsKhz(b);
+  }
   if (sr != 125000 && sr != 250000 && sr != 333000) return "Unknown symbol rate";
-  if (rep < 0 || rep > 2 || ant < -1 || ant > 1) return "Unknown choice";
+  if (rep < 0 || rep > 4 || ant < -1 || ant > 1) return "Unknown choice";
+  if (hold && (hold < 5 || hold > 3600)) return "The time for each file must be 5 to 3600 seconds, or 0";
   if (!z.length() || z.length() >= sizeof tz) return "Unknown time zone";
   for (char c : z) if (!isalnum((uint8_t)c) && !strchr("<>+-,./:", c)) return "Unknown time zone";
   for (int i = 0; i < nFiles; i++) if (file == names[i]) k = i;
   if (file.length() && k < 0) return "That file is no longer there";
-  strlcpy(ui.call, call.c_str(), sizeof ui.call); f13 = n13; f6 = n6; ui.sr = sr; ui.repeat = rep; ui.ant = ant;
+  strlcpy(ui.call, call.c_str(), sizeof ui.call); f13 = n13; f6 = n6; for (int b = 0; b < 2; b++) if (newOfs[b]) setOfs(b, nOfs[b]); if (!nOfs[0] && !nOfs[1]) ofsPpb[0] = ofsPpb[1] = OFS_NONE;
+  ui.sr = sr; ui.repeat = rep > 2 ? 1 : rep; ui.kind = rep > 2 ? rep - 2 : 0; ui.hold = hold; ui.ant = ant;
   ui.band6 = web.arg("band6") == "1"; ui.dry = web.arg("dry") == "1"; setZone(z.c_str());
   if (k >= 0 && strcmp(ui.file, names[k])) pickFile(names[k]);
+  allFiles();
   prefs.putString("tz", tz); saveSettings(); refresh(); webChanged = true;
   return nullptr;
 }
@@ -128,6 +137,10 @@ static void netJoin() {                                    // join the home netw
   WiFi.persistent(false); WiFi.setHostname(NET_NAME); WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true);
   esp_sntp_servermode_dhcp(true);                          // ask the router for its time server
   WiFi.begin(wifiSsid, wifiPass[0] ? wifiPass : nullptr); netState = NET_JOINING; netSince = millis();
+}
+static bool netQuiet() {                                   // called when the uSD card has to be started
+  if (netState != NET_ON && netState != NET_JOINING) return false;
+  netStop(NET_PAUSED); return true;
 }
 static void netSetup() {                                   // our own network, to choose the home network from a phone or PC
   netStop(NET_OFF);  snprintf(setupPass, sizeof setupPass, "%08u", (unsigned)(esp_random() % 100000000u));
