@@ -1,6 +1,6 @@
 {
   "name": "C5CAST with serial link (ESP32-C5-Zero)",
-  "version": "LINK-1",
+  "version": "LINK-2",
   "new_install_prompt_erase": true,
   "builds": [
     {

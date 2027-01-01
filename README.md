@@ -6,16 +6,27 @@ Play videos, pictures and test cards from a Cheap Yellow Display (CYD) through a
 
 Use Chrome or Edge on a computer. There is nothing to install.
 
-![The CYD's main screen, the screen while transmitting, and the file list](docs/screens.png)
+![The CYD's main screen, the screen while transmitting, the file list and the settings](docs/screens.png)
 
-## Status: beta (0.5)
+## Status: beta (0.12)
 
-| Working on real boards | Not proven on real boards yet |
+| Working on real boards | Only tested in an emulator so far |
 |---|---|
-| Flashing both boards | Playing files from the uSD card |
-| The serial link between them | Wi-Fi setup, clock and settings page |
-| RF output, received on 13 and 6 cm at 250 kS | 333 kS |
-| | The start-up photo and the built-in photo to transmit, new in 0.5 |
+| Flashing both boards, and the serial link between them | The file list for up to 250 files |
+| Reception on 13 and 6 cm | Repeating only the stills or only the videos |
+| Pictures and videos with sound from the uSD card at 250 kS | Turning the screen round |
+| The built-in test card, and a video with sound, at 333 kS | |
+| The built-in photo, and the Wi-Fi setup | |
+
+### New since 0.5
+
+- **333 kS works.** The C5 used to send about 20 filler frames a second, and receivers showed only flashes of picture. This needs the new C5 firmware.
+- **uSD playback** is sturdier: the card is read more slowly, and is restarted if it stops answering. If a card can't be used, the CYD says why, and **Settings > uSD test** checks a card without transmitting.
+- **Repeat** all files, all stills or all videos, with a set time for each file.
+- The file list holds **250 files** from the card.
+- **Settings > Turn screen** turns the picture round, for cases that hold the CYD the other way up.
+
+To update from 0.5, flash **both** boards and leave "Erase device" unticked to keep your settings.
 
 Reports of what works and what doesn't are welcome under [Issues](https://github.com/radiogareth/C5_CYD_What-if-/issues).
 
@@ -76,9 +87,22 @@ python converter/make_ts.py --call MYCALL --card bars --card moving clip.mp4 pho
 
 The first form asks what it needs. Copy the `.ts` files to the top folder of the card. A 250 kS file also plays at 333 kS, but not at 125 kS. Each picture becomes a 30 second file (`--seconds` changes it), so "Repeat all files" makes a slide show.
 
+Put the files in the top folder of the card, because folders are not read. The CYD lists up to 250 files, with names of up to 62 letters.
+
+### Playing them
+
+- The repeat button steps through **Repeat this file**, **Repeat all files**, **Repeat all stills**, **Repeat all videos** and **Play once**. "All" means the files on the card, whichever file was chosen before. Without a card, it means the built-in pictures for the symbol rate you have set. Files made for a faster symbol rate than the one set are skipped.
+- The button next to it sets how many seconds each file is sent for, from 5 to 3600. Longer files are cut and shorter ones repeat. 0 plays each file at its full length.
+- The CYD looks inside each file: movement or sound makes it a video. With a lot of files, the first START can take a minute or so while it checks them; touch the screen to stop it. The results are remembered.
+- If a file is sorted wrongly, rename it so that its name begins with `still` or `video`.
+
+### If the card does not work
+
+Use **Settings > uSD test**. It reads the card without a break, counts dropouts and does not transmit. The card must be FAT32, not exFAT or NTFS. If a card has hung, unplug the CYD **and** the C5 for ten seconds, because the C5's wires can keep the CYD partly powered.
+
 ## 5. Wi-Fi, clock and settings page (optional)
 
-1. On the CYD, open **Settings > Wi-Fi, time and settings page > Choose network**. Scan the code with a phone, or join `C5CYD-setup` with the password on the screen.
+1. On the CYD, open **Settings > Wi-Fi, time, settings page > Choose network**. Scan the code with a phone, or join `C5CYD-setup` with the password on the screen.
 2. The page should open by itself; if not, go to `http://192.168.4.1`. Pick your network, type its password and press "Save and connect".
 3. After that the page is at `http://c5cyd.local`, or at the address on the CYD's Wi-Fi screen.
 
@@ -125,7 +149,7 @@ idf.py build
 - The level always starts at 0. The C5 stops by itself 3 seconds after the CYD goes quiet.
 - The built-in cards are 10 second loops, so leave the repeat button on "Repeat this file". Your callsign is sent as the programme name and is not in the picture.
 - The C5 restarts its transmitter every 15 minutes, with a short gap.
-- "Filler frames" are a normal part of DVB-S2 and receivers skip them. Expect about 10 a minute at 125 kS, 20 at 250 kS and 1200 at 333 kS. Many more means that data is arriving late.
+- "Filler frames" are a normal part of DVB-S2 and receivers skip them. Expect about 10 a minute at 125 kS, 20 at 250 kS and close to none at 333 kS. The count starts again every 15 minutes, with the C5's transmitter. Many more means that data is arriving late.
 - When idle, the C5 still offers the original beacon's Wi-Fi dashboard, `C5_13-6CM_BEACON`, with the default password `pdxbeacon`. Change the password there if others are in range.
 - The C5 still works over USB with the C5Cast panel on a PC or Raspberry Pi.
 

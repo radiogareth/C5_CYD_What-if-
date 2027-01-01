@@ -56,7 +56,7 @@ typedef struct { uint32_t magic, band, khz, sr; int32_t amp; char call[16]; int3
 #define LINK_RX    12
 #define LINK_TX    11
 #define LINK_RTS   9
-#define LINK_VER   "C5CAST-LINK-1"
+#define LINK_VER   "C5CAST-LINK-2"
 uint32_t pdx_rf_live_dummies(void);
 static uint8_t *ring;
 static volatile uint32_t rd, wr;

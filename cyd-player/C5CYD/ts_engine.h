@@ -116,6 +116,39 @@ inline void tsRename(uint8_t *p, const char *name) {
   memset(q, 0xFF, p + 188 - q);
 }
 
+// ---- a good place to cut: the packet in which a complete picture (key frame) starts ---------------------------------
+inline bool tsKeyPicture(const uint8_t *p) {
+  if (p[0] != 0x47 || !(p[1] & 0x40) || (p[3] & 0x30) != 0x30 || !p[4] || !(p[5] & 0x40)) return false;
+  int o = 5 + p[4]; return o + 4 <= 188 && !p[o] && !p[o + 1] && p[o + 2] == 1 && (p[o + 3] & 0xF0) == 0xE0;
+}
+
+// ---- still picture or video? ----------------------------------------------------------------------------------------
+// The files do not say. In a still nearly every picture after a key frame only says "no change" (50 to 140 bytes here), and the converter gives
+// it silence. Feed it samples from several places of the file, begin() before each: one with movement or sound makes the file a video, and so does a
+// little movement in all of them. Measured on 108 stills from the converter: at most 53 % and 35 %.
+#define KIND_PACKETS 320                                // one sample: 1 to 2 seconds
+#define KIND_MOVES   180                                // bytes in a picture that shows movement
+#define KIND_SOUND   800                                // bytes per second: silence takes about 300, sound 2000
+class TsKind {
+ public:
+  TsKind() { allMoving = allPics = 0; begin(); }
+  void begin() { vid = aud = 0xFFFF; cur = -1; key = false; moving = pics = 0; sound = n = 0; }
+  void feed(const uint8_t *p) {
+    n++; uint16_t pid = tsPid(p); if (p[0] != 0x47 || pid == 0x1FFF || !(p[3] & 0x10)) return;
+    int o = 4 + ((p[3] & 0x20) ? p[4] + 1 : 0); if (o >= 188) return;
+    bool first = p[1] & 0x40;
+    if (first && o + 4 <= 188 && !p[o] && !p[o + 1] && p[o + 2] == 1) { if ((p[o + 3] & 0xF0) == 0xE0) vid = pid; else if ((p[o + 3] & 0xE0) == 0xC0) aud = pid; }
+    if (pid == aud) sound += 188 - o;
+    if (pid != vid) return;
+    if (first) { if (cur >= 0 && !key) { bool m = cur >= KIND_MOVES; pics++; allPics++; moving += m; allMoving += m; } cur = 0; key = tsKeyPicture(p); }
+    if (cur >= 0) cur += 188 - o;
+  }
+  bool someMovement() const { return allPics >= 15 && allMoving * 5 >= allPics * 2; }   // after all samples
+  bool video(uint32_t rate) const { return (pics >= 5 && moving * 5 >= pics * 3) || (uint64_t)sound * rate > (uint64_t)n * 1504 * KIND_SOUND; }
+ private:
+  uint16_t vid, aud; int cur, moving, pics, allMoving, allPics; bool key; uint32_t sound, n;
+};
+
 // ---- how much a DVB-S2 QPSK 3/4 channel carries --------------------------------------------------------------
 // 32 packets in 33282 symbols. At 333 kS the C5 was measured (C5CAST notes) to keep up with about 83 % of that.
 inline uint32_t channelRate(uint32_t sr) {

@@ -20,7 +20,8 @@ button.l{width:auto;margin:0;padding:6px 0;background:none;color:var(--link);fon
 <label>Band<select id="band6"><option value="0">13 cm</option><option value="1">6 cm</option></select></label>
 <label>Symbol rate<select id="sr"><option value="125000">125 kS</option><option value="250000">250 kS</option><option value="333000">333 kS</option></select></label>
 <label>13 cm frequency, MHz<input id="f13" inputmode="decimal"></label><label>6 cm frequency, MHz<input id="f6" inputmode="decimal"></label>
-<label>Playing<select id="repeat"><option value="0">Repeat this file</option><option value="1">Repeat all files</option><option value="2">Play once</option></select></label>
+<label>Playing<select id="repeat"><option value="0">Repeat this file</option><option value="1">Repeat all files</option><option value="3">Repeat all stills</option><option value="4">Repeat all videos</option><option value="2">Play once</option></select></label>
+<label>Seconds for each file when repeating all (0 = full length)<input id="hold" inputmode="numeric" maxlength="4"></label>
 <label>Aerial<select id="ant"><option value="-1">C5 setting (normally IPEX)</option><option value="0">On-board ceramic</option><option value="1">IPEX socket</option></select></label>
 <label class="c"><input type="checkbox" id="dry"> Test mode: the RF stage stays off</label>
 <label>Time zone<select id="tz"><option value="GMT0BST,M3.5.0/1,M10.5.0">UK</option><option value="GMT0IST,M3.5.0/1,M10.5.0">Ireland</option><option value="WET0WEST,M3.5.0/1,M10.5.0">Portugal</option><option value="CET-1CEST,M3.5.0,M10.5.0/3">Central Europe</option><option value="EET-2EEST,M3.5.0/3,M10.5.0/4">Eastern Europe</option><option value="UTC0">UTC</option><option value="EST5EDT,M3.2.0,M11.1.0">US Eastern</option><option value="CST6CDT,M3.2.0,M11.1.0">US Central</option><option value="MST7MDT,M3.2.0,M11.1.0">US Mountain</option><option value="PST8PDT,M3.2.0,M11.1.0">US Pacific</option><option value="AEST-10AEDT,M10.1.0,M4.1.0/3">Sydney, Melbourne</option><option value="NZST-12NZDT,M9.5.0,M4.1.0/3">New Zealand</option></select></label>
@@ -33,7 +34,7 @@ button.l{width:auto;margin:0;padding:6px 0;background:none;color:var(--link);fon
 <button>Save and connect</button><p id="sayWifi" class="say" role="status"></p></form>
 <p class="small">The level, start and stop are only on the CYD's own screen. Its Wi-Fi is off while it transmits, so this page does not answer then. To change the network, use Settings, Wi-Fi, Choose network on the CYD.</p>
 </main><script>
-const $=i=>document.getElementById(i),links=['No reply from the C5','C5 ready','C5 starting','On air','Stopping','C5 restarting'],fields=['call','file','band6','sr','repeat','ant','tz'];
+const $=i=>document.getElementById(i),links=['No reply from the C5','C5 ready','C5 starting','On air','Stopping','C5 restarting'],fields=['call','file','band6','sr','repeat','hold','ant','tz'];
 let first=true;
 function say(id,t,bad){$(id).textContent=t;$(id).className='say '+(bad?'bad':'ok')}
 function pick(sel,v){if(![...sel.options].some(o=>o.value===v))sel.add(new Option(v||'Choose a file',v));sel.value=v}
