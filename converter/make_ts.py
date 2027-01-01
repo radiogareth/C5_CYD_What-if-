@@ -10,9 +10,10 @@ Needs Python 3 and ffmpeg (Windows:  winget install Gyan.FFmpeg   /  Pi or Linux
   python make_ts.py --call MYCALL --card bars --card moving
   python make_ts.py --call MYCALL --sr 125 --seconds 20 *.jpg
 """
-import argparse, glob, os, re, shutil, subprocess, sys
+import argparse, functools, glob, os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+HIDE = {"creationflags": 0x08000000} if sys.platform == "win32" else {}     # no black console window behind converter_app.py
 PICS = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff")
 CARDS = {"bars": "smptebars=size={w}x{h}:rate={f}", "moving": "testsrc2=size={w}x{h}:rate={f}"}
 
@@ -39,12 +40,32 @@ def fill(path, ts, seconds):
     if short > 0:
         with open(path, "ab") as f: f.write((b"\x47\x1f\xff\x10" + b"\xff" * 184) * short)
 
-def picture_filter(w, h, call, fill=False):
+@functools.lru_cache(maxsize=64)
+def text_area(ff, text, size):
+    """where the letters land when drawtext is told x=50, y=50: left, top, width, height in pixels; None if it cannot be measured"""
+    r = subprocess.run([ff, "-hide_banner", "-nostats", "-f", "lavfi", "-i", f"color=black:size={size * len(text) + 100}x{size * 2 + 100}", "-frames:v", "1",
+                        "-vf", f"drawtext=fontfile='{font()}':text='{text}':x=50:y=50:fontsize={size}:fontcolor=white,format=gray,bbox", "-f", "null", "-"],
+                       capture_output=True, stdin=subprocess.DEVNULL, **HIDE).stderr.decode(errors="replace")
+    m = re.search(r"x1:(\d+) x2:(\d+) y1:(\d+) y2:(\d+)", r)
+    if not m: return None
+    x1, x2, y1, y2 = map(int, m.groups()); return x1, y1, x2 - x1 + 1, y2 - y1 + 1
+
+def call_label(ff, w, h, call):
+    """filters that put the callsign in the top left corner, on a see-through box with round corners that is as long as the callsign"""
+    size = h // 12; gap = round(size * 0.45); area = text_area(ff, call, size); room = w - 16 - 2 * gap
+    while area and area[2] > room and size > 6:                      # very long: smaller letters, so that it stays inside the picture
+        size = max(6, min(size - 1, size * room // area[2])); area = text_area(ff, call, size)
+    draw = f"drawtext=fontfile='{font()}':text='{call}':fontsize={size}:fontcolor=white"
+    if not area: return f",{draw}:x=8:y=8:box=1:boxcolor=black@0.5:boxborderw={gap}"
+    x, y, tw, th = area; bw, bh = (tw + 2 * gap + 1) // 2 * 2, (th + 2 * gap + 1) // 2 * 2; r = round(bh * 0.3)
+    edge = f"hypot(max(abs(X-{(bw-1)/2})-{bw/2-r},0),max(abs(Y-{(bh-1)/2})-{bh/2-r},0))"    # distance from the straight part, for smooth corners
+    box = f"color=black:size={bw}x{bh}:rate=1:duration=1,format=yuva420p,geq=lum=16:cb=128:cr=128:a='128*clip({r}+0.5-{edge},0,1)'"
+    return f"[p];{box}[b];[p][b]overlay=8:8,format=yuv420p,{draw}:x={8 + (bw - tw) // 2 + 50 - x}:y={8 + (bh - th) // 2 + 50 - y}"
+
+def picture_filter(ff, w, h, call, fill=False):
     """fit the picture to the transmitted size: whole picture with black bars, or filling the screen. call: text in the corner, or None"""
     fit = f"force_original_aspect_ratio=increase,crop={w}:{h}" if fill else f"force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
-    vf = f"scale={w}:{h}:{fit},setsar=1,format=yuv420p"; fo = font()
-    if call and fo: vf += f",drawtext=fontfile='{fo}':text='{call}':x=8:y=8:fontsize={h//12}:fontcolor=white:box=1:boxcolor=black@0.5"
-    return vf
+    return f"scale={w}:{h}:{fit},setsar=1,format=yuv420p" + (call_label(ff, w, h, call) if call and font() else "")
 
 def command(ff, src, out, call, sr, card=None, still=False, has_sound=False, start=0, limit=None, preset="medium", fill=False, show_call=True, stats=("-stats",)):
     """the ffmpeg command that makes one file. limit: length in seconds, None = to the end of the video"""
@@ -56,7 +77,7 @@ def command(ff, src, out, call, sr, card=None, still=False, has_sound=False, sta
         elif start: cmd += ["-ss", f"{start:.3f}"]
         cmd += ["-i", src]
         if not has_sound: cmd += ["-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono"]
-    cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_sound else "1:a:0", "-vf", f"fps={f}," + picture_filter(w, h, call if show_call else None, fill)]
+    cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_sound else "1:a:0", "-vf", f"fps={f}," + picture_filter(ff, w, h, call if show_call else None, fill)]
     if has_sound: cmd += ["-af", "apad"]                              # sound that ends early must not cut the picture short
     if limit: cmd += ["-t", f"{limit:.3f}"]
     if not (card or still): cmd += ["-shortest"]
@@ -80,7 +101,7 @@ def convert(ff, src, out, call, sr, seconds, card=None, preset="medium"):
     if limit: fill(out, rates(sr)[3], limit)
     print(f"  {out}   {os.path.getsize(out)/1e6:.1f} MB, plays at {sr} kS or more"); return True
 
-def clean_call(text): return re.sub(r"[^A-Z0-9/]", "", (text or "").upper())
+def clean_call(text): return re.sub(r"[^A-Z0-9/]", "", (text or "").upper())[:40]                 # 40 still fits across the smallest picture
 def clean_name(path): return re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(path))[0])[:45]
 
 def main():

@@ -52,6 +52,23 @@ class Convert(unittest.TestCase):
     def test_card(self): self.assertAlmostEqual(self.run_one(app.Item(card="moving")), 6, delta=0.1)
     def test_preview(self):
         for i in (app.Item(self.long), app.Item(self.photo), app.Item(card="bars")): self.assertTrue(app.frame(FF, i, 250, "MYCALL", True, 2).startswith(b"\x89PNG"))
+    def bounds(self, colour, sr, call, found):
+        """left, top, right, bottom of the matching pixels, with the callsign put on a plain picture"""
+        w, h = core.rates(sr)[:2]; cmd = [FF, "-v", "error", "-f", "lavfi", "-i", f"color={colour}:size={w}x{h}", "-frames:v", "1", "-vf", core.picture_filter(FF, w, h, call)]
+        raw = subprocess.run(cmd + ["-pix_fmt", "gray", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout; self.assertEqual(len(raw), w * h)
+        hit = [(n % w, n // w) for n, v in enumerate(raw) if found(v)]; xs, ys = zip(*hit); return min(xs), min(ys), max(xs), max(ys), raw[8 * w + 8]
+    def test_callsign_box(self):
+        """clear space on every side of the letters, a length that follows the callsign, and never outside the picture"""
+        for sr in (125, 250, 333):
+            lengths = []
+            for call in ("G1A", "MYCALL", "MYCALL/P", "VP8/MYCALL/MM", "W" * 40):
+                with self.subTest(sr=sr, call=call):
+                    box = self.bounds("white", sr, call, lambda v: v < 200); text = self.bounds("black", sr, call, lambda v: v > 60)
+                    gaps = [text[0] - box[0], text[1] - box[1], box[2] - text[2], box[3] - text[3]]
+                    self.assertGreaterEqual(min(gaps), 5); self.assertLessEqual(max(gaps) - min(gaps), 3, gaps)
+                    self.assertLess(box[2], core.rates(sr)[0] - 6); self.assertGreater(box[4], 200)     # inside the picture; the corner is cut off
+                    lengths.append(box[2])
+            self.assertEqual(lengths, sorted(set(lengths)))
     def test_cancel_leaves_nothing(self):
         e = app.Encoder(FF); i = app.probe(FF, app.Item(self.long)); out = os.path.join(self.d, "stopped.ts")
         with self.assertRaises(app.Cancelled): e.run(i, out, "MYCALL", 250, 6, "slow", False, True, lambda p: e.cancel())
