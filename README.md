@@ -6,25 +6,32 @@ Play videos, pictures and test cards from a Cheap Yellow Display (CYD) through a
 
 Use Chrome or Edge on a computer. There is nothing to install.
 
-![The CYD's main screen, the screen while transmitting, the file list and the settings](docs/screens.png)
+![The CYD's main screen, the screen while transmitting, the file list and the contest card](docs/screens.png)
 
-## Status: beta (0.12)
+## [User guide](docs/guide.md)
 
-| Working on real boards | Only tested in an emulator so far |
+Every screen and button, with pictures and a menu map. There is a [PDF](docs/C5CYD-user-guide.pdf) for printing.
+
+## Status: beta (0.18)
+
+| Working on real boards | Not confirmed on real boards yet |
 |---|---|
-| Flashing both boards, and the serial link between them | The file list for up to 250 files |
-| Reception on 13 and 6 cm | Repeating only the stills or only the videos |
-| Pictures and videos with sound from the uSD card at 250 kS | Turning the screen round |
-| The built-in test card, and a video with sound, at 333 kS | |
+| Flashing both boards, and the serial link between them | Repeating only the stills |
+| Reception on 13 and 6 cm | The contest card's new layout on air (an earlier layout was received) |
+| Pictures and videos with sound from the uSD card at 250 kS | Memories kept after a power-off |
+| The built-in test card, and a video with sound, at 333 kS | Turning the screen round |
+| Repeating only the videos, and a long file list | |
+| The contest card, and the frequency offset | |
 | The built-in photo, and the Wi-Fi setup | |
 
 ### New since 0.5
 
 - **333 kS works.** The C5 used to send about 20 filler frames a second, and receivers showed only flashes of picture. This needs the new C5 firmware.
-- **uSD playback** is sturdier: the card is read more slowly, and is restarted if it stops answering. If a card can't be used, the CYD says why, and **Settings > uSD test** checks a card without transmitting.
+- **Contest card:** your callsign, a 4-digit code and your locator as a picture that the CYD makes by itself, with no PC or uSD card. Each band has its own code.
+- **Frequencies:** the 14 QO-100 narrow channels, ten memories of your own, and an offset for a C5 that comes out beside the set frequency.
 - **Repeat** all files, all stills or all videos, with a set time for each file.
-- The file list holds **250 files** from the card.
-- **Settings > Turn screen** turns the picture round, for cases that hold the CYD the other way up.
+- **uSD playback** is sturdier, and the list holds **250 files**. If a card can't be used, the CYD says why, and **Settings > uSD test** checks a card without transmitting.
+- **Settings** also has /P for portable use, and "Turn screen" for cases that hold the CYD the other way up.
 
 To update from 0.5, flash **both** boards and leave "Erase device" unticked to keep your settings.
 
@@ -46,7 +53,7 @@ Open the [flasher page](https://radiogareth.github.io/C5_CYD_What-if-/flasher/) 
 - **C5:** choose the port called "USB JTAG/serial debug unit". If it is not listed, hold BOOT while plugging it in.
 - **CYD:** choose the "CH340" or "USB Serial" port. If it cannot connect, hold BOOT while it tries.
 
-To flash without the internet, press **Code > Download ZIP** above, unpack it and run `python flasher/start-flasher.py`.
+To flash without the internet, press **Code > Download ZIP** above, unpack the whole zip and double-click `START-FLASHER.bat` on Windows, or run `python flasher/start-flasher.py` elsewhere. This needs Python.
 
 ## 2. Wire them together
 
@@ -91,9 +98,9 @@ Put the files in the top folder of the card, because folders are not read. The C
 
 ### Playing them
 
-- The repeat button steps through **Repeat this file**, **Repeat all files**, **Repeat all stills**, **Repeat all videos** and **Play once**. "All" means the files on the card, whichever file was chosen before. Without a card, it means the built-in pictures for the symbol rate you have set. Files made for a faster symbol rate than the one set are skipped.
-- The button next to it sets how many seconds each file is sent for, from 5 to 3600. Longer files are cut and shorter ones repeat. 0 plays each file at its full length.
-- The CYD looks inside each file: movement or sound makes it a video. With a lot of files, the first START can take a minute or so while it checks them; touch the screen to stop it. The results are remembered.
+- Tap **Repeat** and choose this file, all files, all stills, all videos or play once. "All" means the files on the card, whichever file was chosen before. Without a card, it means the built-in pictures for the symbol rate you have set. Files made for a faster symbol rate than the one set are skipped.
+- The button next to Repeat sets how many seconds each file is sent for, from 5 to 3600. Longer files are cut and shorter ones repeat. 0 plays each file at its full length.
+- The CYD looks inside each file: movement or sound makes it a video. With stills only or videos only, it starts with the first one it finds and looks for the others while it is on air. Press STOP before you switch off, so that it stores what it found.
 - If a file is sorted wrongly, rename it so that its name begins with `still` or `video`.
 
 ### If the card does not work
@@ -125,6 +132,8 @@ python converter/make_media.py --photo shack.jpg --video clip.mp4 --tx shack.jpg
 > [!IMPORTANT]
 > Set **Tools > Partition Scheme > Huge APP (3MB No OTA/1MB SPIFFS)** before you compile. With the default scheme the build stops with "Sketch too big".
 
+Choose the right board in step 2, or the build stops with "WRONG BOARD SELECTED".
+
 1. Install the board package "esp32 by Espressif Systems" (tested with 3.3.13) and the library "LovyanGFX".
 2. Open `cyd-player/C5CYD/C5CYD.ino` and choose the board "ESP32 Dev Module".
 3. Set the partition scheme as above, then Upload.
@@ -147,7 +156,7 @@ idf.py build
 
 - Frequencies start at 2330 and 5665 MHz. The orange note on the screen is only about the UK band plan.
 - The level always starts at 0. The C5 stops by itself 3 seconds after the CYD goes quiet.
-- The built-in cards are 10 second loops, so leave the repeat button on "Repeat this file". Your callsign is sent as the programme name and is not in the picture.
+- The built-in cards are 10 second loops, so leave Repeat on "Repeat this file". Your callsign is sent as the programme name and is not in the picture; the contest card does show it.
 - The C5 restarts its transmitter every 15 minutes, with a short gap.
 - "Filler frames" are a normal part of DVB-S2 and receivers skip them. Expect about 10 a minute at 125 kS, 20 at 250 kS and close to none at 333 kS. The count starts again every 15 minutes, with the C5's transmitter. Many more means that data is arriving late.
 - When idle, the C5 still offers the original beacon's Wi-Fi dashboard, `C5_13-6CM_BEACON`, with the default password `pdxbeacon`. Change the password there if others are in range.
@@ -161,4 +170,5 @@ This project is [GPL-3.0](LICENSE) and stands on other people's work:
 - **[C5Cast 0.3](http://www.g8lce.com/c5cast.html)**, GPL-3.0, which added live streaming into the C5 and is the direct starting point of this firmware.
 - [ESP Web Tools](https://github.com/esphome/esp-web-tools), Apache-2.0, in `flasher/esp-web-tools`.
 - [LovyanGFX](https://github.com/lovyan03/LovyanGFX), in the CYD firmware ([licence](docs/LovyanGFX-license.txt)).
+- The letters on the contest card come from [DejaVu Sans Bold](https://dejavu-fonts.github.io/) ([licence](docs/DejaVu-license.txt)).
 - The [Arduino core for ESP32](https://github.com/espressif/arduino-esp32), LGPL-2.1, and [ESP-IDF](https://github.com/espressif/esp-idf), Apache-2.0.

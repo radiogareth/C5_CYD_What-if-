@@ -3,6 +3,9 @@
  *
  * Arduino IDE: board "ESP32 Dev Module" (esp32 by Espressif, 3.3.x), Partition Scheme "Huge APP" (the sketch then uses its own partitions.csv), library "LovyanGFX". Wiring and settings: config.h
  * For licensed radio amateurs only. You are responsible for staying inside your licence and the band plan. */
+#if defined(ARDUINO) && !defined(CONFIG_IDF_TARGET_ESP32)
+#error "WRONG BOARD SELECTED. You do not need the Arduino IDE: close it and double-click START-FLASHER.bat in the C5CYD folder. If you do want to use the IDE, choose Tools, Board, ESP32 Dev Module."
+#endif
 #include <SPI.h>
 #include <SD.h>
 #include <Preferences.h>
@@ -21,6 +24,7 @@
 #include "ts_engine.h"
 #include "ui.h"
 #include "builtin_ts.h"
+#include "contest_card.h"
 
 struct Src;                           // a file or a built-in test card, see below
 static LGFX lcd;
@@ -29,11 +33,24 @@ static Preferences prefs;
 static UiState ui;
 static bool invertCol, turned;
 static uint32_t f13 = DEF_F13_KHZ, f6 = DEF_F6_KHZ;
+// Frequency offset, kept per band in parts per billion so that it stays right when the frequency changes. A band that has none of its own uses
+// the other band's: an error of the C5's crystal is the same there in parts per billion
+#define OFS_NONE INT32_MIN
+#define OFS_MAX  100000                                // 100 ppm: 240 kHz on 13 cm, 570 on 6 cm
+static int32_t ofsPpb[2] = {OFS_NONE, OFS_NONE};
+static int32_t ofsOf(int b) { return ofsPpb[b] != OFS_NONE ? ofsPpb[b] : ofsPpb[!b] != OFS_NONE ? ofsPpb[!b] : 0; }
+static int ofsKhz(int b) { return (int)lround((b ? f6 : f13) * (ofsOf(b) * 1e-9)); }
+static bool setOfs(int b, int khz) {                    // false: too much
+  long p = lround(khz * 1e9 / (b ? f6 : f13)); if (labs(p) > OFS_MAX) return false;
+  ofsPpb[b] = p; return true;
+}
 
 // ---- files ---------------------------------------------------------------------------------------------------
-#define MAX_FILES 256                                  // with the built-in ones; each takes 90 bytes of memory
+#define MAX_FILES 257                                  // with the built-in ones; each takes 90 bytes of memory
 static char names[MAX_FILES][64];
-static uint32_t fSize[MAX_FILES], fRate[MAX_FILES]; static uint8_t fKind[MAX_FILES];   // kind: 0 not looked at yet, 1 still, 2 video, 3 not usable
+static uint32_t fSize[MAX_FILES], fRate[MAX_FILES], fId[MAX_FILES]; // id: of name and date, so that a file converted again counts as a new one
+static uint32_t nameId(const char *s, uint32_t h = 2166136261u) { while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
+ static uint8_t fKind[MAX_FILES];   // kind: 0 not looked at yet, 1 still, 2 video, 3 not usable
 static int nFiles;
 
 static volatile bool sdOk; static volatile int sdStep;    // step: which of the speeds in SD_HZ
@@ -104,8 +121,10 @@ static bool mountSd(bool again = false) {                 // again: after a read
 }
 // test cards live in the program itself, and media.bin can add pictures of your own, so everything can be sent without a uSD card
 struct Own { const char *name; const uint8_t *data; uint32_t len, sr; };
-static Own own[6] = {{"Built-in test card 250 kS", card250, sizeof card250, 250000}, {"Built-in test card 125 kS", card125, sizeof card125, 125000}, {"Built-in test card 333 kS", card333, sizeof card333, 333000}};
-static int nOwn = 3;
+static const char CONTEST[] = "Contest card";              // not a file: contest_card.h makes it while it is sent
+static CardStream card;
+static Own own[7] = {{"Built-in test card 250 kS", card250, sizeof card250, 250000}, {"Built-in test card 125 kS", card125, sizeof card125, 125000}, {"Built-in test card 333 kS", card333, sizeof card333, 333000}, {CONTEST, nullptr, 0, 0}};
+static int nOwn = 4;
 static int builtin(const char *n) { for (int i = 0; i < nOwn; i++) if (!strcmp(n, own[i].name)) return i; return -1; }
 static void scanSd() {
   ui.sdNote[0] = 0;
@@ -119,7 +138,7 @@ static void scanSd() {
     while ((good = f_readdir(&d, &f) == FR_OK) && f.fname[0]) {
       const char *n = f.fname; size_t l = strlen(n);
       if ((f.fattrib & AM_DIR) || n[0] == '.' || l <= 3 || strcasecmp(n + l - 3, ".ts")) continue;
-      if (l >= 63) longName++; else if (nFiles >= MAX_FILES - nOwn) more++; else { fSize[nFiles] = f.fsize; fKind[nFiles] = 0; strcpy(names[nFiles++], n); }
+      if (l >= 63) longName++; else if (nFiles >= MAX_FILES - nOwn) more++; else { fSize[nFiles] = f.fsize; fId[nFiles] = nameId(n, 2166136261u ^ ((uint32_t)f.fdate << 16 | f.ftime)); fKind[nFiles] = 0; strcpy(names[nFiles++], n); }
     }
     f_closedir(&d);
   }
@@ -127,70 +146,118 @@ static void scanSd() {
   if (more) snprintf(ui.sdNote, sizeof ui.sdNote, "uSD: %d files left out, %d is the most", more, nFiles);
   else if (longName) snprintf(ui.sdNote, sizeof ui.sdNote, "uSD: %d left out, name over 62 letters", longName);
   else if (!nFiles) strlcpy(ui.sdNote, "uSD: no .ts files in the card's top folder", sizeof ui.sdNote);
-  for (int i = 1; i < nFiles; i++) for (int j = i; j && strcasecmp(names[j - 1], names[j]) > 0; j--) { char t[64]; strcpy(t, names[j]); strcpy(names[j], names[j - 1]); strcpy(names[j - 1], t); uint32_t z = fSize[j]; fSize[j] = fSize[j - 1]; fSize[j - 1] = z; }
+  for (int i = 1; i < nFiles; i++) for (int j = i; j && strcasecmp(names[j - 1], names[j]) > 0; j--) { char t[64]; strcpy(t, names[j]); strcpy(names[j], names[j - 1]); strcpy(names[j - 1], t); uint32_t z = fSize[j]; fSize[j] = fSize[j - 1]; fSize[j - 1] = z; z = fId[j]; fId[j] = fId[j - 1]; fId[j - 1] = z; }
 }
 struct Known { uint32_t id, size, rate; uint8_t kind; };   // what has been found out about the files stays valid when the card is read again
 static Known known[MAX_FILES];
-static void saveKnown() { int n = 0; while (n < MAX_FILES && known[n].kind) n++; prefs.putBytes("known", known, n * sizeof known[0]); }   // so that they are looked at only once
-static uint32_t nameId(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
 static void keepKnown() {
   for (int i = 0; i < nFiles; i++) if (builtin(names[i]) < 0 && fKind[i]) {
-    uint32_t id = nameId(names[i]); int k = 0; while (k < MAX_FILES && known[k].kind && known[k].id != id) k++;
+    uint32_t id = fId[i]; int k = 0; while (k < MAX_FILES && known[k].kind && known[k].id != id) k++;
     if (k == MAX_FILES) { memset(known, 0, sizeof known); i = -1; continue; }            // full of files from other cards: start again with this one
     known[k] = {id, fSize[i], fRate[i], fKind[i]};
   }
 }
+static bool foundOut;                                    // something new that has not been saved yet
+static uint8_t missed[MAX_FILES];                        // times a file could not be read: not tried for ever
+static void saveKnown() {                                // in the settings memory, so that each file is looked at only once. Not on air: writing it holds up the program
+  if (!foundOut) return;
+  keepKnown(); int n = 0; while (n < MAX_FILES && known[n].kind) n++;
+  size_t w = prefs.putBytes("kinds", known, n * sizeof known[0]); foundOut = false; Serial.printf("%d files known, %u bytes saved\n", n, (unsigned)w);
+}
 static void scanFiles() {
-  keepKnown(); nFiles = 0; scanSd();
-  for (int i = 0; i < nFiles; i++) { uint32_t id = nameId(names[i]); for (auto &k : known) if (k.kind && k.id == id && k.size == fSize[i]) { fKind[i] = k.kind; fRate[i] = k.rate; } }
+  keepKnown(); nFiles = 0; scanSd(); memset(missed, 0, MAX_FILES);
+  for (int i = 0; i < nFiles; i++) { uint32_t id = fId[i]; for (auto &k : known) if (k.kind && k.id == id && k.size == fSize[i]) { fKind[i] = k.kind; fRate[i] = k.rate; } }
   for (int i = 0; i < nOwn; i++) { fSize[nFiles] = own[i].len; fRate[nFiles] = 0; fKind[nFiles] = 1; strcpy(names[nFiles++], own[i].name); }   // the card's own files come first
 }
-struct Src {                                            // a file on the uSD card or a built-in test card
-  File f; const uint8_t *mem = nullptr; uint32_t len = 0, pos = 0;
+static void cardText(CardText &t) {
+  strlcpy(t.call, ui.airCall, sizeof t.call); strlcpy(t.code, ui.code[ui.band6], sizeof t.code); strlcpy(t.loc, ui.loc, sizeof t.loc); strlcpy(t.band, ui.bandText[ui.band6], sizeof t.band); t.colours = ui.colours;
+}
+struct Src {                                            // a file on the uSD card, a built-in test card or the contest card
+  File f; bool made = false; const uint8_t *mem = nullptr; uint32_t len = 0, pos = 0;
   bool open(const char *name) {
     int b = builtin(name); pos = 0; mem = b < 0 ? nullptr : own[b].data;
     if (mem) { len = own[b].len; return true; }
+    if ((made = b >= 0)) {
+      CardText t; cardText(t);
+      card.begin(t, ui.sr, card250); return true;           // the programme tables are those of a test card
+    }
     char p[72]; snprintf(p, sizeof p, "/%s", name); f = SD.open(p, FILE_READ); len = f ? f.size() : 0; return (bool)f;
   }
-  int read(uint8_t *d, uint32_t n) { if (!mem) return f.read(d, n); if (n > len - pos) n = len - pos; memcpy(d, mem + pos, n); pos += n; return n; }
-  void rewind() { if (mem) pos = 0; else f.seek(0); }
-  void close() { if (!mem) f.close(); }
+  int read(uint8_t *d, uint32_t n) { if (made) { for (uint32_t i = 0; i < n; i += 188) card.packet(d + i); return n; } if (!mem) return f.read(d, n); if (n > len - pos) n = len - pos; memcpy(d, mem + pos, n); pos += n; return n; }
+  void rewind() { if (made) return; if (mem) pos = 0; else f.seek(0); }
+  void close() { if (!mem && !made) f.close(); }
 };
 
 static uint8_t probeBuf[188 * 8];
 static TsInfo probe(Src &f) {
+  if (f.made) return card.info();
   TsProbe p; bool more = true;
   f.rewind();
   while (more) { int n = f.read(probeBuf, sizeof probeBuf); if (n < 188) break; for (int i = 0; more && i + 188 <= n; i += 188) more = p.feed(probeBuf + i); }
   f.rewind();
   return p.result(f.len / 188);
 }
-static uint8_t kindOf(Src &f, const char *name, const TsInfo &in) {   // 1 still, 2 video, 0 the card could not be read
-  if (!strncasecmp(name, "still", 5) || !strncasecmp(name, "testcard_bars", 13)) return 1;   // the name can say it (the bars come with a tone)
-  if (!strncasecmp(name, "video", 5)) return 2;
-  TsKind k; const int spots = 5; uint32_t last = in.packets > KIND_PACKETS ? in.packets - KIND_PACKETS : 0;
-  for (int s = 0; s < spots; s++) {
-    if (!f.f.seek((uint64_t)last * s / spots * 188)) return 0;
-    k.begin();
-    for (uint32_t n = 0; n < KIND_PACKETS && n < in.packets; n += 8) {
-      int got = f.read(probeBuf, sizeof probeBuf); if (got < 188) { if (in.packets - n < 8) break; return 0; }
-      for (int i = 0; i + 188 <= got; i += 188) k.feed(probeBuf + i);
-    }
-    if (k.video(in.rate)) return 2;
-    if (!last) break;
+// Finds out whether a file is a still or a video, in steps of a few ms, so that it can also be done while another file is on air
+class Scout {
+ public:
+  bool begin(int i) {                                      // false: the file cannot be opened
+    drop(); if (!f.open(names[i])) return false;
+    file = i; spot = -1; n = 0; last = 0; p = TsProbe(); k = TsKind(); return true;
   }
-  return k.someMovement() ? 2 : 1;
+  int step() {                                             // 0 not finished, 1 finished, 2 the card could not be read
+    int got = f.read(buf, sizeof buf), pk = got < 188 ? 0 : got / 188; bool end = pk < 8;
+    if (spot < 0) {                                        // first the bit rate
+      bool more = true; for (int i = 0; more && i < pk; i++) more = p.feed(buf + i * 188);
+      if (more && !end) return 0;
+      in = p.result(f.len / 188); const char *name = names[file];
+      if (!in.ok) { if (!sdAlive()) return 2; return done(3); }
+      if (!strncasecmp(name, "still", 5) || !strncasecmp(name, "testcard_bars", 13)) return done(1);   // the name can say it (the bars come with a tone)
+      if (!strncasecmp(name, "video", 5)) return done(2);
+      last = in.packets > KIND_PACKETS ? in.packets - KIND_PACKETS : 0; return next();
+    }
+    for (int i = 0; i < pk; i++) k.feed(buf + i * 188);
+    n += 8; if (end && n < in.packets && n < KIND_PACKETS) return 2;
+    if (n < KIND_PACKETS && n < in.packets) return 0;
+    if (k.video(in.rate, TsKind::wholeSeconds(in.packets, in.rate))) return done(2);
+    if (!last || spot == 4) return done(k.mostlyMoves() ? 2 : 1);
+    return next();
+  }
+  void drop() { if (file >= 0) f.close(); file = -1; }
+  bool busy() const { return file >= 0; }
+ private:
+  int next() { static const uint8_t order[] = {2, 4, 0, 3, 1}; spot++; n = 0; k.begin(); return f.f.seek((uint64_t)last * order[spot] / 5 * 188) ? 0 : 2; }   // the middle first: films can begin with a title
+  int done(int kind) { fRate[file] = in.rate; fKind[file] = kind; drop(); return 1; }
+  Src f; int file = -1, spot; uint32_t n, last; TsProbe p; TsKind k; TsInfo in; uint8_t buf[188 * 8];
+};
+static Scout scout;
+static void look(int i) {                                // find out what file i is, now
+  if (fKind[i] || !scout.begin(i)) return;
+  while (!scout.step()) {}
+  scout.drop(); foundOut |= fKind[i] != 0;
 }
-static void look(int i) {                                // find out what file i is, once
-  if (fKind[i]) return;
-  Src f; if (!f.open(names[i])) return;
-  TsInfo in = probe(f); fRate[i] = in.rate;
-  if (in.ok) fKind[i] = kindOf(f, names[i], in); else if (sdAlive()) fKind[i] = 3;
-  f.close();
+static int unknownFiles() { int c = 0; for (int i = 0; i < nFiles - nOwn; i++) c += !fKind[i] && missed[i] < 2; return c; }
+// The file to look at next. The stills from the converter are all as long as each other, so their sizes are nearly the same, and a video is the
+// odd one out. That only sets the order: what a file is, is always read from the file (or its name). -1: all done
+static int bestGuess() {
+  int best = -1, score = 0, n = nFiles - nOwn;
+  for (int i = 0; i < n; i++) {
+    if (fKind[i] || missed[i] > 1) continue;
+    int alike = 0; for (int j = 0; j < n; j++) { uint32_t d = fSize[i] > fSize[j] ? fSize[i] - fSize[j] : fSize[j] - fSize[i]; alike += d <= fSize[i] / 50; }
+    if (ui.kind == 2) alike = -alike;
+    if (!strncasecmp(names[i], ui.kind == 2 ? "video" : "still", 5)) alike = 1000;
+    if (best < 0 || alike > score) { best = i; score = alike; }
+  }
+  return best;
+}
+static void scoutOnAir() {                               // a small step of the search, called when enough of the file on air is in memory
+  static int i;
+  if (!scout.busy()) { if ((i = bestGuess()) < 0) return; if (!scout.begin(i)) { missed[i]++; return; } }
+  int r = scout.step(); if (r == 2) { missed[i]++; scout.drop(); } else if (r) foundOut = true;
 }
 static bool fits(int i) { return fKind[i] == ui.kind && fRate[i] && fRate[i] <= channelRate(ui.sr); }
 static void pickFile(const char *name) {
-  ui.file[0] = 0; ui.fileRate = ui.fileSecs = 0; ui.fileKind = 0;
+  ui.file[0] = 0; ui.fileRate = ui.fileSecs = 0; ui.fileKind = 0; ui.contest = !strcmp(name, CONTEST);
+  if (ui.contest) { strlcpy(ui.file, name, sizeof ui.file); ui.fileRate = CardStream::rateFor(ui.sr); return; }
   Src f;
   if (!f.open(name)) { if (builtin(name) >= 0) return; if (!mountSd()) { sdWhy(); return; } if (!f.open(name)) return; }
   TsInfo i = probe(f); f.close();
@@ -221,7 +288,7 @@ static void allFiles() {                                 // "all files" with a b
   if (n > 0) pickFile(names[0]);
 }
 static bool reopen(Src &f, const char *name, uint32_t done) {   // the uSD card failed: start it again and go on at the same place
-  f.close();
+  f.close(); scout.drop();                                  // no file may stay open while the card is started again
   for (int t = 0; t < 3 && rdRun; t++) {
     rdRetry = rdRetry + 1; if (mountSd(true) && f.open(name) && f.f.seek(done * 188)) return true;
     f.close(); vTaskDelay(100);
@@ -232,9 +299,9 @@ static void readerTask(void *) {
   static TsJoiner join;
   for (;;) {
     if (!rdRun) { rdBusy = false; vTaskDelay(10); continue; }
-    rdBusy = true; join.reset();
+    rdBusy = true; join.reset(); const bool search = ui.repeat == 1 && ui.kind && !ui.contest;
     int idx = rdIndex, fails = 0, known = -1; TsInfo in;
-    uint32_t item = 0, hold = ui.repeat == 1 ? ui.hold : 0;   // packets sent of this file, repeats included; seconds wanted
+    uint32_t item = 0, hold = ui.repeat == 1 && !ui.contest ? ui.hold : 0;   // packets sent of this file, repeats included; seconds wanted
     while (rdRun) {
       Src f; bool opened = f.open(names[idx]), own = builtin(names[idx]) >= 0;
       if (!opened && !own) opened = reopen(f, names[idx], 0);
@@ -259,17 +326,18 @@ static void readerTask(void *) {
         for (int i = 0; i < n; i++) {
           if (hold && item >= early && (tsKeyPicture(rdBuf + i * 188) || item >= full + sec * 3)) { cut = true; n = i; break; }
           item++;
-          join.packet(rdBuf + i * 188); if (own) tsRename(rdBuf + i * 188, ui.call);
+          join.packet(rdBuf + i * 188); if (own) tsRename(rdBuf + i * 188, ui.airCall);
         }
         size_t len = n * 188, off = 0;
-        while (rdRun && off < len) off += xStreamBufferSend(sbuf, rdBuf + off, len - off, pdMS_TO_TICKS(100));
-        done += n; rdPct = !hold ? (int)((uint64_t)done * 100 / in.packets) : item < full ? (int)((uint64_t)item * 100 / full) : 100;
+        while (rdRun && off < len) if (search && xStreamBufferBytesAvailable(sbuf) > SBUF_BYTES * 3 / 4 && unknownFiles()) { scoutOnAir(); vTaskDelay(1); }   // look for more stills or videos meanwhile
+          else off += xStreamBufferSend(sbuf, rdBuf + off, len - off, pdMS_TO_TICKS(100));
+        done += n; rdPct = f.made ? 100 : !hold ? (int)((uint64_t)done * 100 / in.packets) : item < full ? (int)((uint64_t)item * 100 / full) : 100;
       }
       f.close();
       if (rdErr || ui.repeat == 2) break;
       if (ui.repeat == 1 && (!hold || cut || item >= early)) { idx = nextFile(idx); item = 0; }
     }
-    rdEnd = true;
+    scout.drop(); rdEnd = true;
     while (rdRun) vTaskDelay(10);
   }
 }
@@ -324,7 +392,7 @@ static void linkTask(void *) {
           if (rdErr) { wantStart = false; say("This file cannot be sent at this symbol rate"); finish(); }
           else if (rdEnd || xStreamBufferBytesAvailable(sbuf) > SBUF_BYTES * 3 / 4) {
             wantStart = false; c5Pass = 0; c5Null = 0; c5Dummy = 0;
-            char t[80]; snprintf(t, sizeof t, "\nTX %d %u %u %d %s %d %d\n", ui.band6 ? 6 : 13, (unsigned)ui.khz, (unsigned)ui.sr, ui.level * 3, ui.call, ui.ant, ui.dry ? 1 : 0);
+            char t[80]; snprintf(t, sizeof t, "\nTX %d %u %u %d %s %d %d\n", ui.band6 ? 6 : 13, (unsigned)ui.txKhz, (unsigned)ui.sr, ui.level * 3, ui.call, ui.ant, ui.dry ? 1 : 0);
             Serial2.print(t); ui.link = 2; since = now;
           }
         } else if (wantStart) { wantStart = false; say("No reply from the C5: check wires and power"); finish(); }
@@ -401,26 +469,146 @@ static bool inUk(uint32_t k) {
   for (auto &r : b) if (k >= r[0] + half && k <= r[1] - half) return true;
   return false;
 }
+static bool qoText(char *out, size_t n) {                  // on a QO-100 channel: where to listen
+  out[0] = 0; if (ui.band6 || !qoChannel(ui.khz, ui.sr)) return false;
+  uint32_t d = ui.khz + QO_DOWN_KHZ; int l = snprintf(out, n, "Receive on %u.%03u", (unsigned)(d / 1000), (unsigned)(d % 1000));
+  if (ui.ofs[0]) snprintf(out + l, n - l, "   offset %+d kHz", ui.ofs[0]);
+  return true;
+}
+static void saveMems() { prefs.putBytes("mems", ui.mem, sizeof ui.mem); }
 static void saveSettings() {
-  prefs.putString("call", ui.call); prefs.putUInt("f13", f13); prefs.putUInt("f6", f6); prefs.putBool("band6", ui.band6);
-  prefs.putUInt("sr", ui.sr); prefs.putInt("rep", ui.repeat); prefs.putInt("kind", ui.kind); prefs.putUInt("hold", ui.hold); prefs.putInt("ant", ui.ant); prefs.putString("file", ui.file); prefs.putBool("inv", invertCol); prefs.putBool("turn", turned);
+  prefs.putBool("memown", ui.memOwn);
+  prefs.putString("call", ui.call); prefs.putUInt("f13", f13); prefs.putUInt("f6", f6); prefs.putInt("ofs13", ofsPpb[0]); prefs.putInt("ofs6", ofsPpb[1]); prefs.putBool("band6", ui.band6);
+  prefs.putUInt("sr", ui.sr); prefs.putInt("rep", ui.repeat); prefs.putInt("kind", ui.kind); prefs.putUInt("hold", ui.hold); prefs.putInt("ant", ui.ant); prefs.putString("file", ui.file); prefs.putString("loc", ui.loc); prefs.putString("code13", ui.code[0]); prefs.putString("code6", ui.code[1]); prefs.putString("band13", ui.bandText[0]); prefs.putString("bandt6", ui.bandText[1]); prefs.putBool("slashp", ui.portable); prefs.putInt("colours", ui.colours); prefs.putBool("inv", invertCol); prefs.putBool("turn", turned);
 }
 static void refresh() {                                     // work out what may be done and why not
-  ui.khz = ui.band6 ? f6 : f13; ui.ukOut = UK_HINT && !inUk(ui.khz);
-  const char *m = "";
-  ui.canStart = false;
+  ui.khz = ui.band6 ? f6 : f13; for (int b = 0; b < 2; b++) { ui.ofs[b] = ofsKhz(b); ui.ofsOwn[b] = ofsPpb[b] != OFS_NONE; } ui.txKhz = ui.khz + ui.ofs[ui.band6];
+  ui.ukOut = UK_HINT && !inUk(ui.khz);
+  static char om[48]; const char *m = "";
+  ui.canStart = false; if (ui.contest) ui.fileRate = CardStream::rateFor(ui.sr);
+  size_t cl = strlen(ui.call); bool p = ui.portable && cl && !(cl > 1 && !strcmp(ui.call + cl - 2, "/P")); snprintf(ui.airCall, sizeof ui.airCall, "%s%s", ui.call, p ? "/P" : "");
   if (!ui.file[0]) m = ui.sdNote[0] ? ui.sdNote : "Choose a file";
   else if (!sdOk && builtin(ui.file) < 0) m = "No uSD card found (FAT32): tap the file box to retry";
+  else if (ui.contest && !ui.loc[0] && !ui.code[ui.band6][0]) m = "Contest card: tap the box above, then Contest";
   else if (!ui.fileRate) m = "This file cannot be used";
   else if (ui.fileRate > channelRate(ui.sr)) m = "This file needs a higher symbol rate";
   else if (!ui.call[0]) m = "Enter your callsign in Settings";
   else if (ui.link != 1) m = ui.link ? "Wait for the C5" : "No reply from the C5: check wires and power";
   else if (!ui.level) m = "Raise the level to start";
-  else { ui.canStart = true; if (ui.ukOut) m = "Note: outside the UK amateur segments"; }
+  else if (ui.band6 ? ui.txKhz < 5650000 || ui.txKhz > 5850000 : ui.txKhz < 2300000 || ui.txKhz > 2450000) m = "With the offset this is outside the C5's range";
+  else { ui.canStart = true; if (ui.ukOut) m = "Note: outside the UK amateur segments"; else if (ui.ofs[ui.band6]) { snprintf(om, sizeof om, "Frequency offset %+d kHz", ui.ofs[ui.band6]); m = om; }
+    if (!ui.ukOut && qoText(om, sizeof om)) m = om; }
   strlcpy(ui.msg, m, sizeof ui.msg);
 }
 static void showMain() { refresh(); lcd.fillScreen(C_BG); uiMain(lcd, ui); }
 
+// ---- frequency: QO-100 channels, the user's own memories, or typed ------------------------------------------------------------
+static bool goodKhz(uint32_t k) { return (k >= 2300000 && k <= 2450000) || (k >= 5650000 && k <= 5850000); }
+static bool askKhz(const char *title, uint32_t &k) {        // false: cancelled. k is 0 after a frequency that cannot be used
+  char v[16]; snprintf(v, sizeof v, "%u.%03u", (unsigned)(k / 1000), (unsigned)(k % 1000));
+  if (!editText(title, v, sizeof v, "1234567890.")) return false;
+  double f = atof(v); k = f < 10000 ? (uint32_t)(f * 1000.0 + 0.5) : 0; if (!goodKhz(k)) k = 0;
+  return true;
+}
+static void tune(uint32_t k, uint32_t sr) { ui.band6 = k >= 5000000; (ui.band6 ? f6 : f13) = k; ui.sr = sr; }                       // loop() saves it
+static void memoryScreen(int slot) {
+  Memory m = ui.mem[slot]; char note[48] = ""; bool draw = true;
+  if (!m.khz) m = {ui.khz, ui.sr, ""};                      // an empty one starts with what is in use now
+  for (;;) {
+    if (draw) { uiMemory(lcd, ui, slot, m, note); draw = false; }
+    int x, y; if (!touched(x, y)) { delay(10); continue; }
+    draw = true; note[0] = 0;
+    if (M_X.in(x, y)) return;
+    if (M_OK.in(x, y)) { ui.mem[slot] = m; saveMems(); return; }
+    if (M_DEL.in(x, y)) { memset(&ui.mem[slot], 0, sizeof m); saveMems(); return; }
+    if (M_KHZ.in(x, y)) { uint32_t k = m.khz; if (askKhz("MHz: 2300 to 2450, or 5650 to 5850", k)) { if (k) m.khz = k; else strcpy(note, "Not changed: outside 2300-2450 and 5650-5850"); } }
+    else if (M_SR.in(x, y)) m.sr = m.sr == 125000 ? 250000 : m.sr == 250000 ? 333000 : 125000;
+    else if (M_NAME.in(x, y)) editText("Name, for example GB3HV. Empty: none", m.name, sizeof m.name, "1234567890QWERTYUIOPASDFGHJKL/ZXCVBNM-");
+    else draw = false;
+  }
+}
+static void freqScreen() {
+  bool draw = true; ui.memEdit = false;
+  for (;;) {
+    if (draw || webChanged) { webChanged = false; refresh(); lcd.startWrite(); uiFreq(lcd, ui); lcd.endWrite(); draw = false; }
+    int x, y; if (!touched(x, y)) { delay(10); continue; }
+    if (F_X.in(x, y)) return;
+    if (F_TYPE.in(x, y)) {
+      uint32_t k = ui.khz; if (!askKhz("MHz: 2300 to 2450, or 5650 to 5850", k)) { draw = true; continue; }
+      if (k) tune(k, ui.sr); else say("Frequency not changed: outside the range");
+      return;
+    }
+    if (F_PAGE.in(x, y)) { ui.memOwn = !ui.memOwn; ui.memEdit = false; draw = true; }
+    else if (F_EDIT.in(x, y) && ui.memOwn) { ui.memEdit = !ui.memEdit; draw = true; }
+    else if (!ui.memOwn) { for (int i = 0; i < QO_CHANNELS; i++) if (qoBox(i).in(x, y)) { tune(qoKhz(i + 1), 333000); return; } }
+    else for (int i = 0; i < MEMS; i++) if (memBox(i).in(x, y)) {
+      if (ui.mem[i].khz && !ui.memEdit) { tune(ui.mem[i].khz, ui.mem[i].sr); return; }
+      memoryScreen(i); draw = true; break;
+    }
+  }
+}
+
+// ---- contest card: the codes follow the usual ATV contest rules, four digits that are not the same and not in sequence, for each band and place
+static int codeFault(const char *c) {                     // 1 not four digits, 2 all the same, 3 in sequence (1234, 8765)
+  if (strlen(c) != 4) return 1;
+  int d = c[1] - c[0]; bool even = c[2] - c[1] == d && c[3] - c[2] == d; return !even ? 0 : !d ? 2 : d == 1 || d == -1 ? 3 : 0;
+}
+static void newCode(int b) {
+  for (;;) {                                              // stricter than the rules: four different digits, and no two neighbours in sequence anywhere
+    int v = 1000 + esp_random() % 9000; char c[8]; snprintf(c, sizeof c, "%d", v); bool ok = true;
+    for (int k = 0; k < 2; k++) if (ui.code[k][0]) { int o = atoi(ui.code[k]); ok &= v - o > 100 || o - v > 100; }       // not near the old one or the other band's
+    for (int i = 0; i < 4; i++) for (int j = 0; j < i; j++) { int d = c[i] - c[j]; ok &= d && (i - j > 1 || (d != 1 && d != -1)); }
+    if (ok) { strcpy(ui.code[b], c); return; }
+  }
+}
+static void newCodes() { newCode(0); newCode(1); }
+static bool goodLocator(const char *l) {                  // IO91, IO91VL, IO91VL28 or IO91VL28AB
+  size_t n = strlen(l); if (n < 4 || n > 10 || n % 2) return false;
+  for (size_t i = 0; i < n; i++) { char last = i < 2 ? 'R' : 'X'; if (i / 2 % 2 ? !isdigit((uint8_t)l[i]) : l[i] < 'A' || l[i] > last) return false; }
+  return true;
+}
+static void cardView(int x0, int y0) {                    // the card at a quarter of its size, from the same drawing code as the one on air
+  CardPicture p; CardText t; cardText(t); p.set(t);
+  uint8_t Y[256], U[64], V[64]; auto clip = [](int v) { return v < 0 ? 0 : v > 255 ? 255 : v; };
+  for (int y = 0; y < CARD_H; y += 16) for (int x = 0; x < CARD_W; x += 16) {
+    p.block(x, y, 16, 16, Y, U, V);
+    for (int j = 0; j < 4 && y + j * 4 < CARD_H; j++) for (int i = 0; i < 4; i++) {
+      int a = 0, b = 0, c = 0; for (int k = 0; k < 16; k++) a += Y[(j * 4 + k / 4) * 16 + i * 4 + k % 4];
+      for (int k = 0; k < 4; k++) { int q = (j * 2 + k / 2) * 8 + i * 2 + k % 2; b += U[q]; c += V[q]; }
+      a = (a / 16 - 16) * 298; b = b / 4 - 128; c = c / 4 - 128;
+      lcd.drawPixel(x0 + x / 4 + i, y0 + y / 4 + j, lcd.color565(clip((a + 409 * c) >> 8), clip((a - 100 * b - 208 * c) >> 8), clip((a + 516 * b) >> 8)));
+    }
+  }
+}
+static void contestScreen() {
+  bool draw = true; pickFile(CONTEST); ui.repeat = 0; ui.conNote[0] = 0;
+  if (!ui.call[0]) strcpy(ui.conNote, "Enter your callsign in Settings first");
+  for (;;) {
+    if (draw) { refresh(); lcd.startWrite(); uiContest(lcd, ui, cardColours[ui.colours].name); cardView(4, 29); lcd.endWrite(); draw = false; }
+    int x, y, b = ui.band6; if (!touched(x, y)) { delay(10); continue; }
+    draw = true;
+    if (C_OK.in(x, y)) { saveSettings(); return; }
+    if (C_SW.in(x, y)) { ui.band6 = !ui.band6; ui.conNote[0] = 0; }
+    else if (C_P.in(x, y)) { ui.portable = !ui.portable; ui.conNote[0] = 0; }
+    else if (C_COL.in(x, y)) { ui.colours = (ui.colours + 1) % CARD_COLOURS; ui.conNote[0] = 0; }
+    else if (C_NEW.in(x, y)) { newCodes(); strcpy(ui.conNote, "New codes for both bands"); }
+    else if (C_LOC.in(x, y)) {
+      char v[12]; strcpy(v, ui.loc);
+      if (!editText("Locator, for example IO91VL. Empty: none", v, 11, "1234567890QWERTYUIOPASDFGHJKL/ZXCVBNM") || !strcmp(v, ui.loc)) continue;
+      if (v[0] && !goodLocator(v)) { strcpy(ui.conNote, "Not a locator: it should look like IO91VL"); continue; }
+      strcpy(ui.loc, v); if (v[0]) newCodes(); strcpy(ui.conNote, v[0] ? "New place, so new codes for both bands" : "");
+    } else if (C_BAND.in(x, y)) {
+      char v[8]; strcpy(v, ui.bandText[b]);
+      if (!editText("Band on the card, for example 70cm", v, 8, "1234567890.cmMGHz") || !strcmp(v, ui.bandText[b])) continue;
+      strcpy(ui.bandText[b], v); ui.conNote[0] = 0; if (v[0] && ui.code[b][0]) { newCode(b); strcpy(ui.conNote, "Another band, so a new code"); }
+    } else if (C_CODE.in(x, y)) {
+      char v[8]; strcpy(v, ui.code[b]);
+      if (!editText("Your 4-digit code for this band. Empty: none", v, 5, "1234567890")) continue;
+      int f = codeFault(v); if (f == 1 && v[0]) { strcpy(ui.conNote, "Not changed: a code has 4 digits"); continue; }
+      strcpy(ui.code[b], v); strcpy(ui.conNote, f == 2 ? "Note: the digits are all the same" : f == 3 ? "Note: the digits are in sequence" : v[0] && !strcmp(ui.code[0], ui.code[1]) ? "Note: both bands have the same code" : "");
+    } else draw = false;
+  }
+}
 static void fileScreen() {
   lcd.fillScreen(C_BG); scanFiles(); int top = 0; bool draw = true;
   for (int i = 0; i < nFiles; i++) if (!strcmp(names[i], ui.file)) top = i / listRows(ui) * listRows(ui);
@@ -428,12 +616,27 @@ static void fileScreen() {
     if (draw) { uiList(lcd, ui, names, nFiles, top); draw = false; }
     int x, y, rows = listRows(ui); if (!touched(x, y)) { delay(10); continue; }
     if (L_X.in(x, y)) { allFiles(); return; }
+    if (L_CON.in(x, y)) { contestScreen(); return; }
     if (L_UP.in(x, y) && top) { top -= rows; draw = true; }
     if (L_DN.in(x, y) && top + rows < nFiles) { top += rows; draw = true; }
     for (int i = 0; i < rows && top + i < nFiles; i++) if (listRow(i).in(x, y)) {
+      if (!strcmp(names[top + i], CONTEST)) { contestScreen(); return; }
       int b = builtin(names[top + i]); if (b >= 0) ui.sr = own[b].sr;      // a built-in card brings its own symbol rate
       if (b >= 0 && ui.repeat == 1 && nFiles > nOwn) ui.repeat = 0;                   // and "all files" means those on the uSD card
       pickFile(names[top + i]); saveSettings(); return;
+    }
+  }
+}
+static void repeatScreen() {
+  if (nFiles == nOwn) scanFiles();                        // the uSD card may have been put in later
+  bool draw = true;
+  for (;;) {
+    if (draw || webChanged) { webChanged = false; uiRepeat(lcd, ui, nFiles > nOwn); draw = false; }
+    int x, y; if (!touched(x, y)) { delay(10); continue; }
+    if (RP_BACK.in(x, y)) return;
+    for (int i = 0; i < REPEATS; i++) if (listRow(i).in(x, y)) {
+      ui.repeat = !i ? 0 : i == 4 ? 2 : 1; ui.kind = ui.repeat == 1 ? i - 1 : 0;
+      allFiles(); return;
     }
   }
 }
@@ -494,6 +697,26 @@ static void sdTestScreen() {
   }
   sdStep = 0; scanFiles();
 }
+static void offsetScreen() {
+  char note[56] = ""; bool draw = true;
+  for (;;) {
+    if (draw || webChanged) { webChanged = false; refresh(); uiOffset(lcd, ui, note); draw = false; }
+    int x, y; if (!touched(x, y)) { delay(10); continue; }
+    int b = ui.band6, d = O_M10.in(x, y) ? -10 : O_M1.in(x, y) ? -1 : O_P1.in(x, y) ? 1 : O_P10.in(x, y) ? 10 : 0;
+    draw = true; note[0] = 0;
+    if (O_OK.in(x, y)) { saveSettings(); return; }
+    if (O_BAND.in(x, y)) ui.band6 = !ui.band6;
+    else if (O_ZERO.in(x, y)) ofsPpb[0] = ofsPpb[1] = OFS_NONE;
+    else if (d) { if (!setOfs(b, ui.ofs[b] + d)) strcpy(note, "That is the largest offset"); }
+    else if (O_MEAS.in(x, y)) {                              // measured with the offset shown now, so that it can be refined
+      char v[16]; snprintf(v, sizeof v, "%u.%03u", (unsigned)(ui.khz / 1000), (unsigned)(ui.khz % 1000));
+      if (editText("What the receiver shows now, in MHz", v, sizeof v, "1234567890.")) {
+        double m = atof(v) * 1000.0;
+        if (m < ui.khz * 0.9998 || m > ui.khz * 1.0002 || !setOfs(b, (int)lround((double)ui.khz * ui.txKhz / m) - (int)ui.khz)) strcpy(note, "Not changed: too far from the set frequency");
+      }
+    } else draw = false;
+  }
+}
 static void settingsScreen() {
   bool draw = true;
   for (;;) {
@@ -502,8 +725,10 @@ static void settingsScreen() {
     draw = true;
     if (S_OK.in(x, y)) { saveSettings(); return; }
     if (S_CALL.in(x, y)) editText("Your callsign", ui.call, sizeof ui.call, "1234567890QWERTYUIOPASDFGHJKL/ZXCVBNM");
+    else if (S_P.in(x, y)) ui.portable = !ui.portable;
     else if (S_ANT.in(x, y)) ui.ant = ui.ant == 1 ? -1 : ui.ant + 1;
     else if (S_DRY.in(x, y)) ui.dry = !ui.dry;
+    else if (S_OFS.in(x, y)) offsetScreen();
     else if (S_NET.in(x, y)) netScreen();
     else if (S_SD.in(x, y)) sdTestScreen();
     else if (S_CAL.in(x, y)) calibrate();
@@ -512,20 +737,20 @@ static void settingsScreen() {
     else draw = false;
   }
 }
-static int firstOfKind(int k) {                           // stills or videos only: looks at every file now, as there is no time for it on air. -1: cannot start
-  const char *what = ui.kind == 1 ? "stills" : "videos"; char t[64]; int n = nFiles - nOwn, any = 0; bool found = false; lgfx::touch_point_t p;
-  for (int i = 0; i < 100 && lcd.getTouch(&p); i++) delay(20);                       // the press on START is over
-  for (int i = 0; i < n; i++) {
-    if (fKind[i]) continue;
-    snprintf(t, sizeof t, "Looking for %s: %d of %d (touch to stop)", what, i + 1, n); lcd.fillRect(0, 183, 320, 16, C_BG);
+static int firstOfKind(int k) {                           // stills or videos only: where to start. Looks only until it has one, the rest is done on air. -1: cannot start
+  const char *what = ui.kind == 1 ? "stills" : "videos"; char t[64]; int n = nFiles - nOwn, any = 0, all = unknownFiles(), i; lgfx::touch_point_t p;
+  for (int j = 0; j < n; j++) { i = (k < n ? k + j : j) % n; if (fits(i)) return i; }
+  for (int j = 0; j < 100 && lcd.getTouch(&p); j++) delay(20);                       // the press on START is over
+  for (int c = 1; (i = bestGuess()) >= 0; c++) {
+    snprintf(t, sizeof t, "Looking for %s: %d of %d (touch to stop)", what, c < all ? c : all, all); lcd.fillRect(0, 183, 320, 16, C_BG);
     lcd.setFont(&lgfx::fonts::Font2); lcd.setTextDatum(lgfx::middle_center); lcd.setTextColor(C_ACC, C_BG); lcd.drawString(t, 160, 191);
-    if (lcd.getTouch(&p)) { keepKnown(); saveKnown(); while (lcd.getTouch(&p)) delay(20); say("Stopped looking"); return -1; }
+    if (lcd.getTouch(&p)) { saveKnown(); while (lcd.getTouch(&p)) delay(20); say("Stopped looking"); return -1; }
     look(i); if (!fKind[i] && mountSd(true)) look(i);
-    found = true;
-    if (!fKind[i] && !sdAlive()) { sdOk = false; say("uSD: the card stopped answering"); return -1; }
+    if (!fKind[i]) { if (!sdAlive()) { sdOk = false; say("uSD: the card stopped answering"); return -1; } missed[i] = 2; }
+    if (fits(i)) { saveKnown(); return i; }
   }
-  if (found) { keepKnown(); saveKnown(); }
-  for (int j = 0; j < n; j++) { int i = (k < n ? k + j : j) % n; if (fits(i)) return i; any += fKind[i] == ui.kind; }
+  saveKnown();
+  for (i = 0; i < n; i++) any += fKind[i] == ui.kind;
   snprintf(t, sizeof t, any ? "The %s need a higher symbol rate" : "No %s found on the uSD card", what); say(t); return -1;
 }
 static void startPlay() {
@@ -554,15 +779,21 @@ void setup() {
   prefs.begin("c5cyd", false); turned = prefs.getBool("turn", false);
   lcd.init(); turnScreen(); lcd.setBrightness(200);
   strlcpy(ui.call, prefs.getString("call", DEF_CALL).c_str(), sizeof ui.call); f13 = prefs.getUInt("f13", DEF_F13_KHZ); f6 = prefs.getUInt("f6", DEF_F6_KHZ);
+  ofsPpb[0] = prefs.getInt("ofs13", OFS_NONE); ofsPpb[1] = prefs.getInt("ofs6", OFS_NONE);
   ui.band6 = prefs.getBool("band6", false); ui.sr = prefs.getUInt("sr", 250000); ui.repeat = prefs.getInt("rep", 0); ui.kind = prefs.getInt("kind", 0); ui.hold = prefs.getUInt("hold", 0); ui.ant = prefs.getInt("ant", -1);
+  ui.memOwn = prefs.getBool("memown", false); if (prefs.getBytes("mems", ui.mem, sizeof ui.mem) != sizeof ui.mem) memset(ui.mem, 0, sizeof ui.mem);
+  for (auto &m : ui.mem) { m.name[sizeof m.name - 1] = 0; if (!goodKhz(m.khz) || (m.sr != 125000 && m.sr != 250000 && m.sr != 333000)) m.khz = 0; }
   invertCol = prefs.getBool("inv", false); if (invertCol) lcd.invertDisplay(true);
   uint16_t cal[8]; if (prefs.getBytes("cal", cal, sizeof cal) == sizeof cal) lcd.setTouchCalibrate(cal);
+  strlcpy(ui.loc, prefs.getString("loc", "").c_str(), sizeof ui.loc); strlcpy(ui.code[0], prefs.getString("code13", "").c_str(), sizeof ui.code[0]); strlcpy(ui.code[1], prefs.getString("code6", "").c_str(), sizeof ui.code[1]);
+  strlcpy(ui.bandText[0], prefs.getString("band13", "13cm").c_str(), sizeof ui.bandText[0]); strlcpy(ui.bandText[1], prefs.getString("bandt6", "6cm").c_str(), sizeof ui.bandText[1]); ui.portable = prefs.getBool("slashp", false);
+  ui.colours = prefs.getInt("colours", 0); if (ui.colours < 0 || ui.colours >= CARD_COLOURS) ui.colours = 0;
   mediaBegin(); splashShow();
   lcd.fillScreen(C_BG); lcd.setFont(&lgfx::fonts::Font2); lcd.setTextColor(C_TXT, C_BG); lcd.setTextDatum(lgfx::middle_center);
   lcd.drawString("C5CYD " APP_VERSION, 160, 100); lcd.drawString("Hold the screen now to calibrate the touch", 160, 130);
   for (int i = 0, h = 0; i < 25; i++) { lgfx::touch_point_t p; h = lcd.getTouch(&p) ? h + 1 : 0; if (h > 12) { while (lcd.getTouch(&p)) delay(20); calibrate(); break; } delay(60); }
 
-  prefs.getBytes("known", known, sizeof known);
+  prefs.getBytes("kinds", known, sizeof known); if (prefs.isKey("known")) prefs.remove("known");   // "known": from before 0.18, when grainy photos were taken for videos
   if (!sbuf) sbuf = xStreamBufferCreate(SBUF_BYTES, 1);
   scanFiles(); if (!sdOk && whyRestart()) { delay(700); scanFiles(); }     // after a dip in the supply the card needs a moment
   String last = prefs.getString("file", ""); for (int i = 0; i < nFiles; i++) if (last == names[i]) pickFile(names[i]);
@@ -594,30 +825,24 @@ void loop() {
       ui.airSecs = link == 3 || link == 5 ? (millis() - airStart) / 1000 : 0; ui.dummies = c5Dummy; ui.retries = rdRetry; ui.sdMHz = sdHz[sdStep] / 1000000; ui.filePct = rdPct; ui.bufPct = xStreamBufferBytesAvailable(sbuf) * 100 / SBUF_BYTES;
       uint32_t p = c5Pass, q = c5Null; if (p < p0) p0 = n0 = 0; if (p > p0) { ui.padPct = (q - n0) * 100 / (p - p0); p0 = p; n0 = q; }
       if (rdRun) strlcpy(ui.file, names[rdIndex], sizeof ui.file);
-      strlcpy(ui.msg, link == 2 ? "Starting the C5" : link == 4 ? (millis() < msgUntil ? linkMsg : "Stopping") : link == 5 ? "The C5 is restarting its transmitter" : ui.ukOut ? "Note: outside the UK amateur segments" : "", sizeof ui.msg);
+      strlcpy(ui.msg, link == 2 ? "Starting the C5" : link == 4 ? (millis() < msgUntil ? linkMsg : "Stopping") : link == 5 ? "The C5 is restarting its transmitter" : ui.ukOut ? "Note: outside the UK amateur segments" : "", sizeof ui.msg); if (link == 3 && !ui.ukOut) qoText(ui.msg, sizeof ui.msg);
+      int un = link == 3 && ui.repeat == 1 && ui.kind && !ui.contest ? unknownFiles() : 0;
+      if (un) snprintf(ui.msg, sizeof ui.msg, "Looking for more %s: %d files to go", ui.kind == 1 ? "stills" : "videos", un);
       uiAir(lcd, ui, full);
     }
     wasAir = true;
   } else {
-    if (wasAir) { wasAir = false; for (int i = 0; i < 800 && rdBusy; i++) delay(10); pickFile(String(ui.file).c_str()); lcd.fillScreen(C_BG); shown = -1; }
+    if (wasAir) { wasAir = false; for (int i = 0; i < 800 && rdBusy; i++) delay(10); pickFile(String(ui.file).c_str()); if (!rdBusy) saveKnown(); lcd.fillScreen(C_BG); shown = -1; }
     if (tap) {
       msgUntil = 0; bool redraw = true;
-      if (B_FILE.in(x, y)) fileScreen();
+      if (B_FILE.in(x, y)) { fileScreen(); }
       else if (B_BAND.in(x, y)) ui.band6 = !ui.band6;
-      else if (B_FREQ.in(x, y)) {
-        char v[16]; uint32_t k = ui.band6 ? f6 : f13; snprintf(v, sizeof v, "%u.%03u", (unsigned)(k / 1000), (unsigned)(k % 1000));
-        if (editText(ui.band6 ? "Frequency in MHz, 5650 to 5850" : "Frequency in MHz, 2300 to 2450", v, sizeof v, "1234567890.")) {
-          uint32_t nk = (uint32_t)(atof(v) * 1000.0 + 0.5);
-          if (ui.band6 ? (nk >= 5650000 && nk <= 5850000) : (nk >= 2300000 && nk <= 2450000)) (ui.band6 ? f6 : f13) = nk;
-          else say("Frequency not changed: outside the range");
-        }
-      } else if (B_SR.in(x, y)) ui.sr = ui.sr == 125000 ? 250000 : ui.sr == 250000 ? 333000 : 125000;
+      else if (B_FREQ.in(x, y)) freqScreen();
+      else if (B_SR.in(x, y)) ui.sr = ui.sr == 125000 ? 250000 : ui.sr == 250000 ? 333000 : 125000;
       else if (B_LDN.in(x, y)) ui.level = ui.level > 5 ? ui.level - 5 : 0;
       else if (B_LUP.in(x, y)) ui.level = ui.level < 95 ? ui.level + 5 : 100;
-      else if (B_REP.in(x, y)) {
-        if (ui.repeat == 1 && ui.kind < 2) ui.kind++; else { ui.repeat = (ui.repeat + 1) % 3; ui.kind = 0; }   // this file, all files, all stills, all videos, once
-        if (ui.repeat == 1 && !ui.kind) { if (nFiles == nOwn) scanFiles(); allFiles(); }          // the uSD card may have been put in later
-      } else if (B_HOLD.in(x, y)) {
+      else if (B_REP.in(x, y) || (ui.repeat != 1 && B_REPW.in(x, y))) repeatScreen();
+      else if (ui.repeat == 1 && B_HOLD.in(x, y)) {
         char v[8] = ""; if (ui.hold) snprintf(v, sizeof v, "%u", (unsigned)ui.hold);
         if (editText("Seconds for each file, 5 to 3600. 0: full length", v, 5, "1234567890")) { int s = atoi(v); ui.hold = !s ? 0 : s < 5 ? 5 : s > 3600 ? 3600 : s; }
       }

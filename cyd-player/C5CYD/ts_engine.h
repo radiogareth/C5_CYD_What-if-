@@ -123,16 +123,17 @@ inline bool tsKeyPicture(const uint8_t *p) {
 }
 
 // ---- still picture or video? ----------------------------------------------------------------------------------------
-// The files do not say. In a still nearly every picture after a key frame only says "no change" (50 to 140 bytes here), and the converter gives
-// it silence. Feed it samples from several places of the file, begin() before each: one with movement or sound makes the file a video, and so does a
-// little movement in all of them. Measured on 108 stills from the converter: at most 53 % and 35 %.
+// The files do not say. What gives a still away: the pictures that no other picture builds on (x265 makes many) have nothing to add in it and are
+// tiny, often enough even when the photo is grainy and the others are large. The converter also gives a still silence and a length of whole seconds.
+// Feed it samples from five places of the file, begin() before each and end() after it.
+// Measured on 189 stills from the converter: at least 38 % tiny. Clips with movement: 0 to 7 %, and up to 53 % in cartoons and slow scenes.
 #define KIND_PACKETS 320                                // one sample: 1 to 2 seconds
-#define KIND_MOVES   180                                // bytes in a picture that shows movement
+#define KIND_TINY    100                                // bytes
 #define KIND_SOUND   800                                // bytes per second: silence takes about 300, sound 2000
 class TsKind {
  public:
-  TsKind() { allMoving = allPics = 0; begin(); }
-  void begin() { vid = aud = 0xFFFF; cur = -1; key = false; moving = pics = 0; sound = n = 0; }
+  TsKind() { allTiny = allPics = busy = 0; begin(); }
+  void begin() { vid = aud = 0xFFFF; cur = -1; tiny = pics = 0; sound = n = 0; }
   void feed(const uint8_t *p) {
     n++; uint16_t pid = tsPid(p); if (p[0] != 0x47 || pid == 0x1FFF || !(p[3] & 0x10)) return;
     int o = 4 + ((p[3] & 0x20) ? p[4] + 1 : 0); if (o >= 188) return;
@@ -140,13 +141,28 @@ class TsKind {
     if (first && o + 4 <= 188 && !p[o] && !p[o + 1] && p[o + 2] == 1) { if ((p[o + 3] & 0xF0) == 0xE0) vid = pid; else if ((p[o + 3] & 0xE0) == 0xC0) aud = pid; }
     if (pid == aud) sound += 188 - o;
     if (pid != vid) return;
-    if (first) { if (cur >= 0 && !key) { bool m = cur >= KIND_MOVES; pics++; allPics++; moving += m; allMoving += m; } cur = 0; key = tsKeyPicture(p); }
+    if (first) { if (cur >= 0) { pics++; tiny += cur <= KIND_TINY; } cur = spare(p, o) ? 0 : -1; }
     if (cur >= 0) cur += 188 - o;
   }
-  bool someMovement() const { return allPics >= 15 && allMoving * 5 >= allPics * 2; }   // after all samples
-  bool video(uint32_t rate) const { return (pics >= 5 && moving * 5 >= pics * 3) || (uint64_t)sound * rate > (uint64_t)n * 1504 * KIND_SOUND; }
+  // after each sample. whole: silent files from the converter that are not whole seconds long cannot be stills, so less is enough
+  bool video(uint32_t rate, bool whole) {
+    if ((uint64_t)sound * rate > (uint64_t)n * 1504 * KIND_SOUND) return true;
+    allPics += pics; allTiny += tiny; if (pics < 5) return false;
+    if (!whole) return tiny * 100 <= pics * 35;
+    busy += tiny * 20 <= pics; return busy >= 2;
+  }
+  bool mostlyMoves() const { return allPics >= 10 && allTiny * 4 < allPics; }   // after the last sample
+  static bool wholeSeconds(uint32_t packets, uint32_t rate) {
+    static const uint32_t sr[] = {125000, 250000, 333000}; double r = rate;
+    for (uint32_t s : sr) { double c = (uint32_t)((uint64_t)s * 48128 / 33282); if (s == 333000) c = (uint32_t)(c * 0.8); if (r > c * 0.999 && r < c * 1.001) r = c; }
+    double sec = packets * 1504.0 / r; uint32_t w = (uint32_t)(sec + 0.01); return w && (sec - w) * r / 1504 <= 30;
+  }
  private:
-  uint16_t vid, aud; int cur, moving, pics, allMoving, allPics; bool key; uint32_t sound, n;
+  static bool spare(const uint8_t *p, int o) {             // does a picture start here that no other one builds on?
+    for (int i = o + 9; i + 3 < 188; i++) if (!p[i] && !p[i + 1] && p[i + 2] == 1) { int t = p[i + 3] >> 1 & 63; if (t < 32) return t < 16 && !(t & 1); }
+    return false;
+  }
+  uint16_t vid, aud; int cur, tiny, pics, allTiny, allPics, busy; uint32_t sound, n;
 };
 
 // ---- how much a DVB-S2 QPSK 3/4 channel carries --------------------------------------------------------------
