@@ -14,9 +14,9 @@ import make_ts as core
 try: from tkinterdnd2 import DND_FILES, TkinterDnD
 except ImportError: TkinterDnD = None
 
-APP, VERSION = "C5CYD Converter", "0.1"
+APP, VERSION = "C5CYD Converter", "0.2"
 WIN = sys.platform == "win32"
-HIDE = {"creationflags": 0x08000000} if WIN else {}                  # no black console window for each ffmpeg
+HIDE = core.HIDE
 BG, CARD, EDGE, FIELD, TEXT, DIM, ACC, GO, BAD = "#111111", "#1d1f21", "#3a3d40", "#0a0a0a", "#eeeeee", "#a5a9ad", "#ffa500", "#1f8a56", "#ff7a5c"
 VIDEOS = "*.mp4 *.mov *.mkv *.avi *.m4v *.webm *.mpg *.mpeg *.wmv *.mts *.m2ts *.ts *.3gp *.flv"
 PICTURES = " ".join("*" + e for e in core.PICS)
@@ -94,7 +94,7 @@ def frame(ff, item, sr, call, fill, at):
     w, h, f = core.rates(sr)[:3]; cmd = [ff, "-v", "error"]
     if item.card: cmd += ["-f", "lavfi", "-i", core.CARDS[item.card].format(w=w, h=h, f=f)]
     else: cmd += (["-ss", f"{at:.2f}"] if item.video else []) + ["-i", item.src]
-    vf = core.picture_filter(w, h, call, fill) + f",scale={PREVIEW[0]}:{PREVIEW[1]}"
+    vf = core.picture_filter(ff, w, h, call, fill) + f",scale={PREVIEW[0]}:{PREVIEW[1]}"
     r = subprocess.run(cmd + ["-map", "0:v:0", "-frames:v", "1", "-vf", vf, "-c:v", "png", "-f", "image2pipe", "-"], capture_output=True, stdin=subprocess.DEVNULL, **HIDE)
     return r.stdout
 
